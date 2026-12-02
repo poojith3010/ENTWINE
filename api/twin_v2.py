@@ -485,6 +485,7 @@ async def list_twin_anomalies(
     asset_code: str | None = Query(default=None),
     severity: str | None = Query(default=None),
     explanation_status: str | None = Query(default=None),
+    ep_status: str | None = Query(default=None, alias="status"),
     start: datetime | None = Query(default=None),
     end: datetime | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=2000),
@@ -521,6 +522,7 @@ async def list_twin_anomalies(
         WHERE (CAST(:asset_code AS TEXT) IS NULL OR ms.entwine_asset_code = CAST(:asset_code AS TEXT) OR ae.asset_code = CAST(:asset_code AS TEXT))
           AND (CAST(:severity AS TEXT) IS NULL OR ae.severity = CAST(:severity AS TEXT))
           AND (CAST(:expl_status AS TEXT) IS NULL OR ae.explanation_status = CAST(:expl_status AS TEXT))
+          AND (CAST(:ep_status AS TEXT) IS NULL OR ae.status = CAST(:ep_status AS TEXT))
           AND (CAST(:start_ts AS TIMESTAMPTZ) IS NULL OR COALESCE(ae.start_time, ae.time) >= CAST(:start_ts AS TIMESTAMPTZ))
           AND (CAST(:end_ts AS TIMESTAMPTZ) IS NULL OR COALESCE(ae.end_time, ae.time) <= CAST(:end_ts AS TIMESTAMPTZ))
         ORDER BY COALESCE(ae.peak_time, ae.time) DESC, ae.anomaly_id DESC
@@ -534,6 +536,7 @@ async def list_twin_anomalies(
                 "asset_code": canonical,
                 "severity": severity,
                 "expl_status": explanation_status,
+                "ep_status": ep_status,
                 "start_ts": start_utc,
                 "end_ts": end_utc,
                 "limit": limit,
@@ -860,3 +863,68 @@ async def post_whatif_pf_correction(
         start=start_utc,
         end=end_utc,
     )
+
+
+@router.get("/topology")
+async def get_twin_topology(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Return all 9 in-scope twin nodes (with live state) and ``twin_asset_edges``."""
+    nodes_query = text(
+        """
+        SELECT
+            ts.measurement_source_id,
+            ms.source_name,
+            ms.entwine_asset_code AS asset_code,
+            ts.asset_kind,
+            ts.source_mode,
+            ts.as_of_time,
+            ts.real_power_kw,
+            ts.power_factor_pct,
+            ts.expected_real_power_kw,
+            ts.residual_kw,
+            ts.data_quality_flag,
+            ts.source_status,
+            EXISTS (
+                SELECT 1 FROM anomaly_events ae
+                WHERE ae.measurement_source_id = ts.measurement_source_id
+                  AND ts.as_of_time IS NOT NULL
+                  AND ae.start_time IS NOT NULL
+                  AND ae.end_time IS NOT NULL
+                  AND ts.as_of_time BETWEEN ae.start_time AND ae.end_time
+            ) AS anomaly_active
+        FROM twin_state ts
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = ts.measurement_source_id
+        ORDER BY ts.measurement_source_id ASC
+        """
+    )
+    edges_query = text(
+        """
+        SELECT
+            e.edge_id,
+            e.parent_measurement_source_id,
+            pm.entwine_asset_code AS parent_asset_code,
+            pm.source_name AS parent_source_name,
+            e.child_measurement_source_id,
+            cm.entwine_asset_code AS child_asset_code,
+            cm.source_name AS child_source_name,
+            e.edge_type,
+            e.confirmed,
+            e.evidence,
+            e.created_at
+        FROM twin_asset_edges e
+        JOIN measurement_sources pm
+          ON pm.measurement_source_id = e.parent_measurement_source_id
+        JOIN measurement_sources cm
+          ON cm.measurement_source_id = e.child_measurement_source_id
+        ORDER BY e.edge_id ASC
+        """
+    )
+    try:
+        n_res = await db.execute(nodes_query)
+        e_res = await db.execute(edges_query)
+        return {
+            "nodes": [_serialize_row(dict(r)) for r in n_res.mappings().all()],
+            "edges": [_serialize_row(dict(r)) for r in e_res.mappings().all()],
+        }
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc

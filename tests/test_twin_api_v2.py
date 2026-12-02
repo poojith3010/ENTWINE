@@ -156,3 +156,21 @@ def test_v2_phase3_models_audit_anomalies_and_explain_jobs(v2_client: TestClient
     r_job = v2_client.get(f"/api/v2/twin/jobs/{job_payload['job_id']}")
     assert r_job.status_code == 200
     assert r_job.json()["kind"] == "grcf_explain"
+
+
+def test_v2_phase5_topology_and_anomalies_status_filter(v2_client: TestClient) -> None:
+    r_topo = v2_client.get("/api/v2/twin/topology")
+    assert r_topo.status_code == 200
+    topo = r_topo.json()
+    assert len(topo["nodes"]) == 9
+    assert len(topo["edges"]) == 7
+    assert all("confirmed" in e for e in topo["edges"])
+    assert all(e["confirmed"] is False for e in topo["edges"])
+    assert {n["asset_code"] for n in topo["nodes"]} >= {
+        "PH-01-MAIN-VCB", "PH-01-A", "PH-01-B", "PH-01-B-UPS",
+        "PH-01-C", "PH-01-D", "PH-01-E", "PH-01-LTG", "PH-01-DG1",
+    }
+
+    r_status = v2_client.get("/api/v2/twin/anomalies", params={"status": "new", "limit": 5})
+    assert r_status.status_code == 200
+    assert all(row["status"] == "new" for row in r_status.json())
