@@ -89,7 +89,7 @@ class TestAssetRegistry:
         assert row[0] == "main"
         assert row[1] == "manual_export"
         assert row[2] == 900       # 15-minute sampling
-        assert row[3] is True      # active
+        assert row[3] is False     # retired in Phase 1.1; superseded by PH-01-A
 
 
 # ── 2. State Telemetry (Ingestion) ────────────────────────────────────────────

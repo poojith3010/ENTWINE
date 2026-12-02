@@ -24,3 +24,19 @@
 ## D0.5 — Anchoring v1 window/monthly endpoints to `MAX(time)`
 - **What:** Updated `/api/v1/telemetry/{meter_code}/window`, `/monthly`, and `/anomaly-window` in `api/main.py` to anchor default lookbacks to the asset's `MAX(state_telemetry.time)` instead of `NOW()`, and added optional `start`/`end` UTC query parameters while preserving existing response models.
 - **Why:** Dataset telemetry ends in Dec 2025 / Jan 2026; anchoring to `NOW()` caused `/window?hours=48` and `/monthly` to return 404 on historical data.
+
+## D1.1 — Retiring `PH-A-MAIN` / `PH-A-BLK` without deleting rows
+- **What:** Added `registry/resolve.py::resolve_asset_code` (`PH-A-MAIN` → `PH-01-A`, `PH-A-BLK` → `PH-01`), added nullable `notes` to `meters`, set `meters.is_active = FALSE` (`notes = 'superseded by PH-01-A'`) on `PH-A-MAIN`, and set `buildings.notes = 'superseded by PH-01 / PH-01-A'` on `PH-A-BLK`. Updated `tests/test_block_a_e2e.py::TestAssetRegistry::test_pha_main_meter_exists` to assert `is_active is False`.
+- **Why:** `state_telemetry` and `anomaly_events` still FK-reference `PH-A-MAIN` (`meter_id = 14`), so rows must be preserved while marking them superseded.
+
+## D1.2 — Unified wide reader (`models/twin_data_connector.py`) and `v_state_telemetry_compat`
+- **What:** Switched `get_building_state_df` to read wide UTC-indexed frames directly from `interval_telemetry` via `measurement_sources` and `resolve_asset_code` (through `get_asset_telemetry_df`), returning all 17 canonical metrics as `float`. Created `v_state_telemetry_compat` (long EAV view for `PH-01-A`) and marked `state_telemetry` deprecated in code comments.
+- **Why:** Enables all 9 in-scope sources to be read uniformly without breaking existing callers (`orchestrator`, `sim_pipeline`, `test_twin_data_connector`).
+
+## D1.3 — `twin_asset_edges` seeding from `registry/asset_mapping.csv`
+- **What:** Seeded `7` edges in `twin_asset_edges`: `B_BLOCK -> B_BLOCK_UPS` (`parent_asset = PH-01-B`, `strong_inference`) and `MAIN_VCB -> {A_BLOCK, B_BLOCK, C_BLOCK, D_BLOCK, E_BLOCK, LIGHTING}` (`strong_inference`). All `7` have `confirmed = FALSE`. `DG_1` has no stated parent/child edge in `asset_mapping.csv`, so no edge was fabricated for it. No edges touch `POWERHOUSE_1_INCOMER`, `FROM_POWERHOUSE_2`, or `TO_POWERHOUSE_2`.
+- **Why:** Preserves topology honesty (`confirmed = TRUE` only when explicitly confirmed in `asset_mapping.csv`).
+
+## D1.4 — Continuous aggregates and baseline derivation (`twin/baseline.py`)
+- **What:** Created `cagg_telemetry_1h` (70,598 rows) and `cagg_telemetry_1d` (3,033 rows) using `AVG/MIN/MAX` for instantaneous metrics and `last(col, ts)` for cumulative energy counters. Extended `baseline_parameters` with `measurement_source_id` and `content_hash`, and derived IST hour-of-week `p10/p50/p90` (`real_power_kw`) + `p05/p50/p95` (`power_factor_pct`) from each source's chronologically first 80% (`BASELINE_MIN_OBS_PER_SLOT = 20`; all 8 non-`DG_1` sources had `168/168` slots populated with `min_slot_obs >= 136`; `DG_1` excluded).
+- **Why:** Avoids averaging cumulative energy counters and prevents train/test leakage into the tail 20% evaluation period.

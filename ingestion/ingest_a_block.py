@@ -1,4 +1,8 @@
-"""Data ingestion pipeline for A Block historical energy time-series.
+"""DEPRECATED Block-A prototype ingestion pipeline (`state_telemetry` EAV table).
+
+NOTE: Retained only for the legacy Block-A prototype and its tests; superseded
+by ``interval_telemetry`` (Module 2) and ``twin_state_history`` /
+``v_state_telemetry_compat``.
 
 Parses the XLS report, locates the true data headers, creates the
 state_telemetry table if needed, and inserts readings into TimescaleDB

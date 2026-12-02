@@ -19,3 +19,21 @@
 - **Measured numbers:**
   - `interval_telemetry` total curated rows across the 9 in-scope sources: **281,987** (`A_BLOCK` = `33,620` = `33,528` XLS + `92` CSV).
   - `state_telemetry` (`PH-A-MAIN`): `502,920` rows before and after reload; timestamps `100%` identical to `POWERHOUSE_1.A_BLOCK` XLS rows in `interval_telemetry`.
+
+---
+
+## Gate 1 — Unified Data Model and Asset Graph
+
+- **Date:** 2026-12-02
+- **Status:** **PASS**
+- **What was done:**
+  1. Implemented canonical resolver `registry/resolve.py::resolve_asset_code` (`PH-A-MAIN` → `PH-01-A`, `PH-A-BLK` → `PH-01`), retired `PH-A-MAIN` (`is_active = FALSE`) without deleting rows, and wired the resolver into `models/`, `api/`, and `dashboard/`.
+  2. Applied `migrations/003_twin_state_layer.sql`: `v_state_telemetry_compat`, `twin_asset_edges` (`7` unconfirmed edges among in-scope sources, `0` quarantined edges), continuous aggregates `cagg_telemetry_1h` (`70,598` rows) and `cagg_telemetry_1d` (`3,033` rows) using `last()` for cumulative energy counters, and `baseline_parameters` extensions (`measurement_source_id`, `content_hash`).
+  3. Switched `models/twin_data_connector.py` to read wide UTC-indexed DataFrames from `interval_telemetry` for all 9 in-scope sources.
+  4. Implemented `twin/baseline.py` (`4,056` rows across 8 sources × `507` params; `DG_1` excluded) and `twin/reconcile.py` (`docs/twin/RECONCILIATION_PHASE1.md`).
+- **Gate 1 checks:**
+  - `python -m pytest -q`: **71 passed** in `45.80s` (including `test_asset_resolver.py` and `test_phase1_unified.py`).
+  - `python registry/validate_registry.py`: **MODULE 1: PASS**.
+  - `python -m ingestion.run --validate`: **15/15 passed**.
+  - `python -m twin.reconcile`: reported `2,130` daily report comparisons and `31,284` `MAIN_VCB` vs block-sum intervals (mean `MAIN_VCB` `466.180 kW` vs mean 6-block sum `54.661 kW`; unexplained residual `411.519 kW`, never forced to zero).
+

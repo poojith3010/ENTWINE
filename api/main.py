@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from registry.resolve import resolve_asset_code
 from validation.live_meter_service import (
     LiveMeterSimulator,
     SimulatedReading,

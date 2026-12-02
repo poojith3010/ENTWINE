@@ -26,6 +26,7 @@ import httpx
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from registry.resolve import resolve_asset_code
 from validation.sim_pipeline import run_full_sim_pipeline
 from validation.live_meter_simulation import (
     build_validation_figure,
