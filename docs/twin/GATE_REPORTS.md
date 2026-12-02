@@ -1,0 +1,21 @@
+# ENTWINE Digital Twin — Gate Reports
+
+---
+
+## Gate 0 — Clean Baseline and Bug Fixes
+
+- **Date:** 2026-12-02
+- **Status:** **PASS**
+- **What was done:**
+  1. Archived leftover dashboard work (`18` code files, excluding `real time energy data.zip` and `real time energy data/`) onto branch `archive/dashboard-leftovers` (`10a364d`), and restored `feature/digital-twin-implementation` cleanly to `db93a67`.
+  2. Brought up TimescaleDB (`entwine_timescaledb`), applied `002_simulated_live_meter.sql`, restored Module 1 registry rows (`PH-01` building name and `sub_panel` meter types, removing unreferenced leftover meter rows `PH-01-DG1`/`PH-01-VCB`), and documented baseline row counts and test observations in `docs/twin/BASELINE.md`.
+  3. Fixed the IST → UTC bug in `ingestion/ingest_a_block.py` using `ingestion.normalize.parse_xls_timestamp` (`Asia/Kolkata` → `UTC`) and reloaded `state_telemetry` for `PH-A-MAIN` (`502,920` rows; `33,528` timestamps `2024-12-31 18:45:00+00` → `2025-12-31 18:30:00+00`).
+  4. Updated `/api/v1/telemetry/{meter_code}/window`, `/monthly`, and `/anomaly-window` in `api/main.py` to anchor default queries to `MAX(time)` with optional explicit `start`/`end` UTC query parameters; fixed `TestClient` pool isolation (`NullPool` under `PYTEST_CURRENT_TEST`, module-scoped fixture) and stale `fetch_latest_anomaly` reference in `tests/test_block_a_e2e.py`.
+  5. Added `tests/test_phase0_fixes.py` covering IST→UTC parsing, DB timestamp parity between `state_telemetry` and `interval_telemetry`, and historical `/window` + `/monthly` + `/anomaly-window` responses.
+- **Gate 0 checks:**
+  - `python registry/validate_registry.py`: **MODULE 1: PASS**
+  - `python -m ingestion.run --validate`: **15/15 passed**
+  - `python -m pytest -q`: **64 passed** in `37.69s` (0 failed, 0 errors)
+- **Measured numbers:**
+  - `interval_telemetry` total curated rows across the 9 in-scope sources: **281,987** (`A_BLOCK` = `33,620` = `33,528` XLS + `92` CSV).
+  - `state_telemetry` (`PH-A-MAIN`): `502,920` rows before and after reload; timestamps `100%` identical to `POWERHOUSE_1.A_BLOCK` XLS rows in `interval_telemetry`.
