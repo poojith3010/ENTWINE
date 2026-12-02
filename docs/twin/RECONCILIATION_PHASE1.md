@@ -1,6 +1,6 @@
 # ENTWINE Phase 1 — Telemetry & Feeder Reconciliation Report
 
-_Generated: 2026-12-02T10:35:12.191455+00:00_
+_Generated: 2026-12-02T12:06:23.441623+00:00_
 
 All discrepancies are reported transparently and never forced to zero.
 

@@ -108,6 +108,25 @@
 
 ---
 
+## Gate 5 — API v2 Completion, Live SLD View, & Final Acceptance
+
+- **Date:** 2026-12-02
+- **Status:** **PASS**
+- **What was done:**
+  1. Completed §8 API v2 in `api/twin_v2.py` (`GET /api/v2/twin/topology` returning all 9 nodes + 7 `twin_asset_edges` with `confirmed` flags, plus `?status=` filter on `GET /api/v2/twin/anomalies`).
+  2. Built `dashboard/twin_view.py` and mounted `"Digital Twin (Powerhouse 1)"` tab into `dashboard/app.py`: live NetworkX + Plotly SLD (`confirmed=False` dashed edges, status-only node colours), live `twin_state` table, replay start/stop/speed controls with 2.5s auto-refresh, asset workbench, system energy balance, advisory PF correction, and CAFA benchmark table.
+  3. Updated `Running Instructions.md` and ran full Gate 5 verification (`docs/twin/FINAL_ACCEPTANCE.md`).
+- **Gate 5 measured results:**
+  - `python -m ingestion.migrate --all`: 5/5 migrations verified.
+  - `python -m twin.reconcile`: `2,130` daily report comparisons, `31,284` `MAIN_VCB` intervals reconciled.
+  - Replay #1 (`speed=0 --batch-size 384`): `33,835` ticks, `281,987` rows in `212.46s`; cached CAFA scoring `259,980` ticks at `0.6249 ms/tick`.
+  - Replay #2 (`speed=0 --batch-size 384`): `33,835` ticks, `281,987` rows in `215.13s`; **R6 hashes identical across all 9 sources**.
+  - `python -m twin.parity`: **PASS for R1–R7 on all 9 sources** (`docs/twin/REPLICATION_REPORT.md`).
+  - Live `uvicorn` + worker + SLD probe: `/state` (`9` assets), `/history` pagination, `/sync/start` (`0.010s`), `/stream` SSE, `/topology` (`9` nodes, `7` edges), `/whatif/pf-correction` (`advisory=True`), `/audit/cafa`, async GrCF jobs (`0.7371s` mean job latency across `363` completed jobs), and SLD rendering all **PASS**.
+  - `python -m pytest -q`: **`99 passed`** in `113.12s` (0 failed, 0 errors).
+
+---
+
 ## Gate 4 — Advisory What-If: Power-Factor Correction
 
 - **Date:** 2026-12-02

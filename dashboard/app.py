@@ -1202,9 +1202,9 @@ def build_dashboard() -> gr.Blocks:
     init_tensor = build_tensor_viewer(state)
 
     with gr.Blocks(title="ENTWINE Digital Twin: Powerhouse A Block") as dashboard:
-        with gr.Tabs():
-            with gr.Tab("Digital Twin (Powerhouse 1)"):
-                build_twin_tab_contents()
+      with gr.Tabs():
+        with gr.Tab("Digital Twin (Powerhouse 1)"):
+            build_twin_tab_contents()
         with gr.Tab("Legacy A-Block Explorer"):
 
             # ── Hero ──────────────────────────────────────────────────────────────

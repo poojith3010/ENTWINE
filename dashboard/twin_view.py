@@ -41,7 +41,7 @@ _SLD_POS_HINT: Final[dict[str, tuple[float, float]]] = {
 
 def _api_get(path: str, params: dict[str, Any] | None = None) -> Any:
     url = f"{API_BASE}{path}"
-    with httpx.Client(timeout=TIMEOUT_S) as client:
+    with httpx.Client(timeout=TIMEOUT_S, trust_env=False) as client:
         resp = client.get(url, params=params)
         resp.raise_for_status()
         return resp.json()
@@ -49,7 +49,7 @@ def _api_get(path: str, params: dict[str, Any] | None = None) -> Any:
 
 def _api_post(path: str, json_body: dict[str, Any] | None = None) -> Any:
     url = f"{API_BASE}{path}"
-    with httpx.Client(timeout=TIMEOUT_S) as client:
+    with httpx.Client(timeout=TIMEOUT_S, trust_env=False) as client:
         resp = client.post(url, json=json_body or {})
         resp.raise_for_status()
         return resp.json()
