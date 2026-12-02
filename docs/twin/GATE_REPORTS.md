@@ -76,5 +76,27 @@
   1. **§11.1 — Separability metric `ρ > 1` and `Fault A` / `Fault B` (`models/cafa_fairness_audit.py`):** Neither the notebooks (`cafa-kct-powerhouse.ipynb`, `grcf-kct-powerhouse.ipynb` do not exist in the repo or git history) nor the design docs define the mathematical formula for `ρ > 1` or which curated events/sources constitute `Fault A` vs `Fault B`. Currently real-data audit rows write `status = 'blocked_missing_spec'` with `rho = NULL`. Confirm either the exact `ρ` formula and fault-group definitions, or confirm leaving real-data `cafa_audit_results` in stratified summary / `blocked_missing_spec` mode.
   2. **§11.2 — Baseline claim `F1 = 0.9524`:** The labeled dataset and random seed cited for `F1 = 0.9524` are not in the repository. Confirm if a curated ground-truth dataset will be supplied, or confirm omitting F1 verification on unlabelled Powerhouse 1 data.
 
+---
+
+## Gate 3b — Notebook Spec Extraction & STOP CONDITION Triggered
+
+- **Date:** 2026-12-02
+- **Status:** **STOPPED AT STEP 1 (STOP CONDITION TRIGGERED)**
+- **Notebooks inspected:** `cafa-kct-powerhouse.ipynb` (18 cells) and `grcf-kct-powerhouse.ipynb` (41 cells); full findings recorded in `docs/twin/NOTEBOOK_SPEC.md` and `docs/twin/DECISIONS.md` (`D3.4`).
+- **Exact missing items & cell references triggering STOP CONDITION:**
+  1. **Annotated ground-truth Kaggle CSVs missing from repo:**
+     - `cafa-kct-powerhouse.ipynb` loads `/kaggle/input/datasets/preethig90/kct-annotated-powerhouse/POWERHOUSE_1.<SOURCE>_2025_ENERGY REPORT_annotated.csv` (Cell 00 output L1–L12; Cell 01 L66 & L88; Cell 02 L71; Cells 04, 06, 08, 10, 12, 14, 16) with ground-truth columns `anomaly` and `anomaly_source`.
+     - `grcf-kct-powerhouse.ipynb` loads `/kaggle/input/datasets/preethignanaprakasam/kct-annotated-powerhouse/POWERHOUSE_1.<SOURCE>_2025_ENERGY REPORT_annotated.csv` (Cell 00 output; Cell 01 L128; Cells 03–40).
+     - **Verified absent:** Zero `*_annotated.csv` files exist anywhere in `c:\Users\Vijey\Documents\ENTWINE`. Consequently, CAFA's ground-truth `sep = r_a.std() / r_n.std()` (`7.88×` on `A_BLOCK`), per-`anomaly_source` recall (`power_zscore = 0.95` vs `freq_deviation = 0.04`), $\chi^2$ fairness tables, and supervised F1 evaluation cannot be executed or reproduced against the notebook datasets without inventing labels.
+  2. **`F1 = 0.9524` dataset, model, and seed missing from BOTH notebooks:**
+     - Searching both notebooks yields **0 occurrences** of `0.9524` (`9524`).
+     - In `cafa-kct-powerhouse.ipynb`, `A_BLOCK` achieves `CAFA-IF F1 = 0.2368` (`AUC = 0.7851`, `Naive-IF F1 = 0.2662`, Cell 01/02 output), peaking at `Naive-IF F1 = 0.4855` / `CAFA-IF F1 = 0.3776` (`TO_POWERHOUSE_2`, Cell 16 output).
+     - In `grcf-kct-powerhouse.ipynb`, best detector `RuleGap+AE` achieves `F1 = 0.6144` (`AUC = 0.9112`, `A_BLOCK`, Cell 01/03) and `F1 = 0.6219` (`AUC = 0.9511`, `TO_POWERHOUSE_2`, Cell 38).
+     - `0.9524` appears **only** in `Documents/kct_digital_twin_poc.html` L218–219 under the `GridReason` card; no GridReason classification notebook, dataset, or seed exists in the repo.
+  3. **`ρ = 1.34` and programmatic `ρ > 1` gate absent from both notebooks:**
+     - `Documents/kct_digital_twin_poc.html` L241–243 cites `ρ = 1.34` and `ρ > 1` applicability. `cafa-kct-powerhouse.ipynb` Cell 01 L284–289 & Cell 02 L310–315 compute `sep = r_a.std() / r_n.std()` (`anomaly σ / normal σ`) with ground-truth `anomaly` labels (`0.95×` on `E_BLOCK`, `7.88×` on `A_BLOCK`), and never define symbol `ρ`, `1.34`, or a threshold gate in code.
+- **Stop Decision:** Per Step 1 STOP CONDITION and Efficiency Rule 11, execution is halted here before Step 2/Step 3/Phase 4 so no ground-truth labels, `ρ` threshold, or `F1 = 0.9524` claims are approximated or guessed.
+
+
 
 
