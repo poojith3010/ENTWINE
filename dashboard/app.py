@@ -27,6 +27,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from registry.resolve import resolve_asset_code
+from dashboard.twin_view import build_twin_tab_contents
 from validation.sim_pipeline import run_full_sim_pipeline
 from validation.live_meter_simulation import (
     build_validation_figure,
@@ -1201,206 +1202,210 @@ def build_dashboard() -> gr.Blocks:
     init_tensor = build_tensor_viewer(state)
 
     with gr.Blocks(title="ENTWINE Digital Twin: Powerhouse A Block") as dashboard:
+        with gr.Tabs():
+            with gr.Tab("Digital Twin (Powerhouse 1)"):
+                build_twin_tab_contents()
+        with gr.Tab("Legacy A-Block Explorer"):
 
-        # ── Hero ──────────────────────────────────────────────────────────────
-        gr.HTML("""
-        <section class="hero">
-            <div class="hero-inner">
-                <div>
-                    <div class="hero-badge">KCT POWERHOUSE &middot; BLOCK A &middot; LIVE RESEARCH OUTPUT</div>
-                    <h1>ENTWINE Digital Twin: Powerhouse A Block</h1>
-                    <p>Operator console &middot; CAFA anomaly detection &middot; GrCF counterfactual explanation &middot; GridReason alerts &middot; PH-A-MAIN</p>
+            # ── Hero ──────────────────────────────────────────────────────────────
+            gr.HTML("""
+            <section class="hero">
+                <div class="hero-inner">
+                    <div>
+                        <div class="hero-badge">KCT POWERHOUSE &middot; BLOCK A &middot; LIVE RESEARCH OUTPUT</div>
+                        <h1>ENTWINE Digital Twin: Powerhouse A Block</h1>
+                        <p>Operator console &middot; CAFA anomaly detection &middot; GrCF counterfactual explanation &middot; GridReason alerts &middot; PH-A-MAIN</p>
+                    </div>
+                    <div style="text-align:right">
+                        <div style="color:#b9c2e0;font-size:11px;">Powerhouse 1 &middot; Kumaraguru College of Technology</div>
+                        <div style="color:var(--amber);font-size:12px;font-weight:700;">Module 3 &middot; Intelligence Dashboard</div>
+                    </div>
                 </div>
-                <div style="text-align:right">
-                    <div style="color:#b9c2e0;font-size:11px;">Powerhouse 1 &middot; Kumaraguru College of Technology</div>
-                    <div style="color:var(--amber);font-size:12px;font-weight:700;">Module 3 &middot; Intelligence Dashboard</div>
-                </div>
-            </div>
-        </section>""")
+            </section>""")
 
-        # ── KPI Strip ─────────────────────────────────────────────────────────
-        kpis = gr.HTML(value=init_kpis)
+            # ── KPI Strip ─────────────────────────────────────────────────────────
+            kpis = gr.HTML(value=init_kpis)
 
-        # ── Refresh button ────────────────────────────────────────────────────
-        with gr.Row():
-            refresh_btn = gr.Button("Refresh Data", elem_classes=["refresh-btn"])
-            gr.Markdown(
-                "_Dashboard auto-loads from FastAPI backend. "
-                "Click Refresh to re-poll for the latest anomaly event._",
-                elem_classes=["muted"],
+            # ── Refresh button ────────────────────────────────────────────────────
+            with gr.Row():
+                refresh_btn = gr.Button("Refresh Data", elem_classes=["refresh-btn"])
+                gr.Markdown(
+                    "_Dashboard auto-loads from FastAPI backend. "
+                    "Click Refresh to re-poll for the latest anomaly event._",
+                    elem_classes=["muted"],
+                )
+
+            gr.HTML("""
+            <div class="section-card">
+                <div class="section-badge badge-amber">SIMULATED LIVE METER</div>
+                <h2>One-Minute Demonstration Stream</h2>
+                <p class="muted">Synthetic readings are stored separately from real historical telemetry. The injected ground-truth event is shown separately from any future model prediction.</p>
+            </div>""")
+            with gr.Row():
+                start_simulator_btn = gr.Button("Start Simulator", elem_classes=["refresh-btn"])
+                stop_simulator_btn = gr.Button("Stop Simulator", elem_classes=["refresh-btn"])
+            simulator_status = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
+
+            # ── Section 1: What Was Detected ─────────────────────────────────────
+            alert_html = gr.HTML(value=init_alert)
+
+            # ── Section 2: How Was It Detected (Methodology) ─────────────────────
+            method_html = gr.HTML(value=init_method)
+
+            # ── Section 3: Charts ─────────────────────────────────────────────────
+            gr.HTML("""
+            <div class="section-card" style="padding-bottom:8px">
+                <div class="section-badge badge-blue">INTERACTIVE CHARTS</div>
+                <h2>Show Me the Data</h2>
+                <p class="muted">
+                    The charts below show the latest telemetry window returned by the API.
+                    The <span style="color:#d64545;font-weight:700;">red dashed line</span> marks when the anomaly was detected.
+                    The <span style="color:#d64545;font-weight:700;">red dot</span> shows the actual observed value.
+                    The <span style="color:#1f9d6b;font-weight:700;">green diamond</span> and <span style="color:#1f9d6b;font-weight:700;">dashed line</span>
+                    show the GrCF counterfactual (what <em>normal operation</em> would have looked like).
+                </p>
+            </div>""")
+
+            with gr.Row():
+                power_chart = gr.Plot(value=init_power, label="")
+            with gr.Row():
+                pf_chart = gr.Plot(value=init_pf, label="")
+            with gr.Row():
+                comp_chart = gr.Plot(value=init_comp, label="")
+            with gr.Row():
+                monthly_chart = gr.Plot(value=init_monthly, label="")
+
+            # ── Section 4: Observed vs Counterfactual Table ───────────────────────
+            table_html = gr.HTML(value=init_table)
+
+            # ── Section 5: Raw Tensor ─────────────────────────────────────────────
+            with gr.Accordion("&#128202; Raw Counterfactual Tensor (16 &times; 10)", open=False):
+                gr.Markdown(
+                    "Each row is a 15-minute time-step. Each column is one of the 10 causal features "
+                    "in the order: **Real Power (kW)**, Is Gap, Is Holiday, Is Weekend, Is Work Hour, "
+                    "**Apparent Power (kVA)**, **Current Avg (A)**, **Frequency (Hz)**, "
+                    "**Power Factor (%)**, **Voltage L-L Avg (V)**. "
+                    "This is the GrCF output — the reconstructed normal trajectory.",
+                    elem_classes=["muted"],
+                )
+                tensor_df = gr.DataFrame(
+                    value=init_tensor,
+                    headers=list(FEATURE_NAMES),
+                    label="GrCF Counterfactual Tensor",
+                    interactive=False,
+                )
+
+            # ── Section 6: Isolated simulated live-meter validation ───────────────
+            gr.HTML("""
+            <div class="section-card">
+                <div class="section-badge badge-amber">MODEL VALIDATION</div>
+                <h2>Test With Simulated Live Meter Data</h2>
+                <p class="muted">
+                    This experiment does not use the database or historical anomaly event.
+                    It creates a fresh <strong>15-minute meter stream</strong>, injects one known
+                    high-load/low-power-factor event, and feeds that stream into the existing CAFA
+                    and GrCF algorithms unchanged. Red X markers show CAFA flags; the shaded region
+                    is the known injected event; the green dashed line is GrCF's alternative.
+                    The report explains the measured residual and feature changes in plain English.
+                </p>
+            </div>""")
+            simulate_btn = gr.Button(
+                "Run New Live-Meter Validation",
+                elem_classes=["refresh-btn"],
             )
-
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">SIMULATED LIVE METER</div>
-            <h2>One-Minute Demonstration Stream</h2>
-            <p class="muted">Synthetic readings are stored separately from real historical telemetry. The injected ground-truth event is shown separately from any future model prediction.</p>
-        </div>""")
-        with gr.Row():
-            start_simulator_btn = gr.Button("Start Simulator", elem_classes=["refresh-btn"])
-            stop_simulator_btn = gr.Button("Stop Simulator", elem_classes=["refresh-btn"])
-        simulator_status = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
-
-        # ── Section 1: What Was Detected ─────────────────────────────────────
-        alert_html = gr.HTML(value=init_alert)
-
-        # ── Section 2: How Was It Detected (Methodology) ─────────────────────
-        method_html = gr.HTML(value=init_method)
-
-        # ── Section 3: Charts ─────────────────────────────────────────────────
-        gr.HTML("""
-        <div class="section-card" style="padding-bottom:8px">
-            <div class="section-badge badge-blue">INTERACTIVE CHARTS</div>
-            <h2>Show Me the Data</h2>
-            <p class="muted">
-                The charts below show the latest telemetry window returned by the API.
-                The <span style="color:#d64545;font-weight:700;">red dashed line</span> marks when the anomaly was detected.
-                The <span style="color:#d64545;font-weight:700;">red dot</span> shows the actual observed value.
-                The <span style="color:#1f9d6b;font-weight:700;">green diamond</span> and <span style="color:#1f9d6b;font-weight:700;">dashed line</span>
-                show the GrCF counterfactual (what <em>normal operation</em> would have looked like).
-            </p>
-        </div>""")
-
-        with gr.Row():
-            power_chart = gr.Plot(value=init_power, label="")
-        with gr.Row():
-            pf_chart = gr.Plot(value=init_pf, label="")
-        with gr.Row():
-            comp_chart = gr.Plot(value=init_comp, label="")
-        with gr.Row():
-            monthly_chart = gr.Plot(value=init_monthly, label="")
-
-        # ── Section 4: Observed vs Counterfactual Table ───────────────────────
-        table_html = gr.HTML(value=init_table)
-
-        # ── Section 5: Raw Tensor ─────────────────────────────────────────────
-        with gr.Accordion("&#128202; Raw Counterfactual Tensor (16 &times; 10)", open=False):
-            gr.Markdown(
-                "Each row is a 15-minute time-step. Each column is one of the 10 causal features "
-                "in the order: **Real Power (kW)**, Is Gap, Is Holiday, Is Weekend, Is Work Hour, "
-                "**Apparent Power (kVA)**, **Current Avg (A)**, **Frequency (Hz)**, "
-                "**Power Factor (%)**, **Voltage L-L Avg (V)**. "
-                "This is the GrCF output — the reconstructed normal trajectory.",
-                elem_classes=["muted"],
+            simulation_report = gr.Markdown(
+                "Click the button to generate simulated meter data and run CAFA + GrCF.",
+                elem_classes=["simulation-report"],
             )
-            tensor_df = gr.DataFrame(
-                value=init_tensor,
-                headers=list(FEATURE_NAMES),
-                label="GrCF Counterfactual Tensor",
+            simulation_chart = gr.Plot(label="Simulation validation")
+            simulation_table = gr.Dataframe(
+                headers=["Feature", "Observed injected event", "GrCF alternative"],
+                datatype=["str", "number", "number"],
                 interactive=False,
+                label="Observed vs GrCF alternative",
             )
 
-        # ── Section 6: Isolated simulated live-meter validation ───────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">MODEL VALIDATION</div>
-            <h2>Test With Simulated Live Meter Data</h2>
-            <p class="muted">
-                This experiment does not use the database or historical anomaly event.
-                It creates a fresh <strong>15-minute meter stream</strong>, injects one known
-                high-load/low-power-factor event, and feeds that stream into the existing CAFA
-                and GrCF algorithms unchanged. Red X markers show CAFA flags; the shaded region
-                is the known injected event; the green dashed line is GrCF's alternative.
-                The report explains the measured residual and feature changes in plain English.
-            </p>
-        </div>""")
-        simulate_btn = gr.Button(
-            "Run New Live-Meter Validation",
-            elem_classes=["refresh-btn"],
-        )
-        simulation_report = gr.Markdown(
-            "Click the button to generate simulated meter data and run CAFA + GrCF.",
-            elem_classes=["simulation-report"],
-        )
-        simulation_chart = gr.Plot(label="Simulation validation")
-        simulation_table = gr.Dataframe(
-            headers=["Feature", "Observed injected event", "GrCF alternative"],
-            datatype=["str", "number", "number"],
-            interactive=False,
-            label="Observed vs GrCF alternative",
-        )
+            # ── Section 7: Live Telemetry Panel ──────────────────────────────────
+            gr.HTML("""
+            <div class="section-card">
+                <div class="section-badge badge-amber">LIVE TELEMETRY</div>
+                <h2>One-Minute Simulated Readings</h2>
+                <p class="muted">
+                    Latest readings from the live-meter service (1-min cadence).<br>
+                    <strong>Red markers</strong> = ground-truth injected anomaly interval
+                    (this is known metadata — not a model prediction).
+                </p>
+            </div>""")
+            live_status_md = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
+            live_telem_chart = gr.Plot(label="Live Simulated Telemetry")
 
-        # ── Section 7: Live Telemetry Panel ──────────────────────────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">LIVE TELEMETRY</div>
-            <h2>One-Minute Simulated Readings</h2>
-            <p class="muted">
-                Latest readings from the live-meter service (1-min cadence).<br>
-                <strong>Red markers</strong> = ground-truth injected anomaly interval
-                (this is known metadata — not a model prediction).
-            </p>
-        </div>""")
-        live_status_md = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
-        live_telem_chart = gr.Plot(label="Live Simulated Telemetry")
+            # ── Section 8: Model Predictions Panel ──────────────────────────────
+            gr.HTML("""
+            <div class="section-card">
+                <div class="section-badge badge-blue">PIPELINE RUNNER</div>
+                <h2>Run Full Integration Pipeline</h2>
+                <p class="muted">
+                    Runs adapter resampling → CAFA → GrCF → GridReason → Audit.
+                    Uses the 14-day built-in simulation when live data is insufficient.
+                    CPU-intensive: expect 30–120 seconds.
+                </p>
+            </div>""")
+            run_pipeline_btn = gr.Button("Run Full Simulation Pipeline", elem_classes=["refresh-btn"])
+            pipeline_status_md = gr.Markdown(
+                "Click **Run Full Simulation Pipeline** to execute CAFA, GrCF, and the audit.",
+                elem_classes=["simulation-report"],
+            )
+            predictions_html = gr.HTML(value="<div class='section-card'><p class='muted'>Pipeline not yet run.</p></div>")
+            grcf_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>GrCF panel will appear after pipeline run.</p></div>")
+            audit_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>Audit panel will appear after pipeline run.</p></div>")
 
-        # ── Section 8: Model Predictions Panel ──────────────────────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-blue">PIPELINE RUNNER</div>
-            <h2>Run Full Integration Pipeline</h2>
-            <p class="muted">
-                Runs adapter resampling → CAFA → GrCF → GridReason → Audit.
-                Uses the 14-day built-in simulation when live data is insufficient.
-                CPU-intensive: expect 30–120 seconds.
-            </p>
-        </div>""")
-        run_pipeline_btn = gr.Button("Run Full Simulation Pipeline", elem_classes=["refresh-btn"])
-        pipeline_status_md = gr.Markdown(
-            "Click **Run Full Simulation Pipeline** to execute CAFA, GrCF, and the audit.",
-            elem_classes=["simulation-report"],
-        )
-        predictions_html = gr.HTML(value="<div class='section-card'><p class='muted'>Pipeline not yet run.</p></div>")
-        grcf_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>GrCF panel will appear after pipeline run.</p></div>")
-        audit_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>Audit panel will appear after pipeline run.</p></div>")
+            # ── Wire up Refresh ───────────────────────────────────────────────────
+            outputs = [kpis, alert_html, method_html, power_chart, pf_chart,
+                   comp_chart, monthly_chart, table_html, tensor_df]
 
-        # ── Wire up Refresh ───────────────────────────────────────────────────
-        outputs = [kpis, alert_html, method_html, power_chart, pf_chart,
-               comp_chart, monthly_chart, table_html, tensor_df]
+            dashboard.load(fn=refresh_all, inputs=[], outputs=outputs)
+            refresh_btn.click(fn=refresh_all, inputs=[], outputs=outputs)
 
-        dashboard.load(fn=refresh_all, inputs=[], outputs=outputs)
-        refresh_btn.click(fn=refresh_all, inputs=[], outputs=outputs)
+            # Live telemetry panel wiring
+            def _refresh_live():
+                status_txt, fig = build_live_telemetry_panel()
+                return status_txt, fig
 
-        # Live telemetry panel wiring
-        def _refresh_live():
-            status_txt, fig = build_live_telemetry_panel()
-            return status_txt, fig
+            dashboard.load(fn=_refresh_live, inputs=[], outputs=[live_status_md, live_telem_chart])
+            start_simulator_btn.click(
+                fn=lambda: build_live_telemetry_panel(),
+                inputs=[],
+                outputs=[live_status_md, live_telem_chart],
+            )
 
-        dashboard.load(fn=_refresh_live, inputs=[], outputs=[live_status_md, live_telem_chart])
-        start_simulator_btn.click(
-            fn=lambda: build_live_telemetry_panel(),
-            inputs=[],
-            outputs=[live_status_md, live_telem_chart],
-        )
+            def _run_pipeline_and_refresh():
+                pipeline = fetch_sim_pipeline_result()
+                summary = pipeline.get("summary", "Pipeline complete.")
+                pred = build_model_predictions_panel(pipeline)
+                grcf = build_grcf_panel(pipeline)
+                audit = build_cafa_audit_panel(pipeline)
+                return summary, pred, grcf, audit
 
-        def _run_pipeline_and_refresh():
-            pipeline = fetch_sim_pipeline_result()
-            summary = pipeline.get("summary", "Pipeline complete.")
-            pred = build_model_predictions_panel(pipeline)
-            grcf = build_grcf_panel(pipeline)
-            audit = build_cafa_audit_panel(pipeline)
-            return summary, pred, grcf, audit
-
-        run_pipeline_btn.click(
-            fn=_run_pipeline_and_refresh,
-            inputs=[],
-            outputs=[pipeline_status_md, predictions_html, grcf_panel_html, audit_panel_html],
-        )
-        simulate_btn.click(
-            fn=run_simulation_for_dashboard,
-            inputs=[],
-            outputs=[simulation_report, simulation_chart, simulation_table],
-        )
-        start_simulator_btn.click(
-            fn=start_simulator_dashboard,
-            inputs=[],
-            outputs=[simulator_status],
-        )
-        stop_simulator_btn.click(
-            fn=stop_simulator_dashboard,
-            inputs=[],
-            outputs=[simulator_status],
-        )
+            run_pipeline_btn.click(
+                fn=_run_pipeline_and_refresh,
+                inputs=[],
+                outputs=[pipeline_status_md, predictions_html, grcf_panel_html, audit_panel_html],
+            )
+            simulate_btn.click(
+                fn=run_simulation_for_dashboard,
+                inputs=[],
+                outputs=[simulation_report, simulation_chart, simulation_table],
+            )
+            start_simulator_btn.click(
+                fn=start_simulator_dashboard,
+                inputs=[],
+                outputs=[simulator_status],
+            )
+            stop_simulator_btn.click(
+                fn=stop_simulator_dashboard,
+                inputs=[],
+                outputs=[simulator_status],
+            )
 
     return dashboard
 
