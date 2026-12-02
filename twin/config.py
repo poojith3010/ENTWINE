@@ -53,3 +53,11 @@ ENERGY_STEP_WARN_REL: Final[float] = 0.25
 EPISODE_GAP_TOLERANCE_SEC: Final[int] = int(os.getenv("TWIN_EPISODE_GAP_SEC", "1800"))
 GRCF_TOP_N: Final[int] = int(os.getenv("TWIN_GRCF_TOP_N", "5"))
 MODEL_LOOKBACK_ROWS: Final[int] = 672  # 7 days @ 15-min cadence (CAFA power_roll_7d)
+
+# ── Injected-fault CAFA benchmark settings (Phase 3b; internal only, not paper) ─
+BENCHMARK_SEED: Final[int] = 42
+BENCHMARK_FAULT_MAGNITUDES: Final[dict[str, tuple[float, float, float]]] = {
+    "power_zscore": (1.5, 2.5, 4.0),       # multiplicative power spike scale factors
+    "freq_deviation": (0.5, 1.5, 3.0),     # +/- Hz shift from grid nominal
+    "poor_pf": (0.75, 0.55, 0.35),         # multiplicative drop factor on lagging PF
+}

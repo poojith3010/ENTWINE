@@ -126,7 +126,9 @@ def test_v2_phase3_models_audit_anomalies_and_explain_jobs(v2_client: TestClient
     assert r_audit.status_code == 200
     audit_rows = r_audit.json()
     assert len(audit_rows) >= 9
-    assert all(r["status"] == "blocked_missing_spec" for r in audit_rows)
+    statuses = {r["status"] for r in audit_rows}
+    assert "blocked_missing_spec" not in statuses
+    assert "injected_fault_benchmark" in statuses
 
     r_anom = v2_client.get("/api/v2/twin/anomalies", params={"limit": 50})
     assert r_anom.status_code == 200

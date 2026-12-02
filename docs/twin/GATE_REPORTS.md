@@ -97,6 +97,15 @@
      - `Documents/kct_digital_twin_poc.html` L241–243 cites `ρ = 1.34` and `ρ > 1` applicability. `cafa-kct-powerhouse.ipynb` Cell 01 L284–289 & Cell 02 L310–315 compute `sep = r_a.std() / r_n.std()` (`anomaly σ / normal σ`) with ground-truth `anomaly` labels (`0.95×` on `E_BLOCK`, `7.88×` on `A_BLOCK`), and never define symbol `ρ`, `1.34`, or a threshold gate in code.
 - **Stop Decision:** Per Step 1 STOP CONDITION and Efficiency Rule 11, execution is halted here before Step 2/Step 3/Phase 4 so no ground-truth labels, `ρ` threshold, or `F1 = 0.9524` claims are approximated or guessed.
 
+## Gate 3 Final Resolution — Injected-Fault Benchmark & Audit Replacement
+
+- **Date:** 2026-12-02
+- **Final Gate 3 Status:** **PASS** (POC `F1 = 0.9524` and `ρ = 1.34` / equivalence with `separability_ratio` retired as unverified POC claims since external Kaggle `*_annotated.csv` and GridReason notebook are unavailable).
+- **Benchmark execution (`python -m models.cafa_fairness_audit`):**
+  - Persisted `127` rows in `cafa_audit_results`: `54` real-data `stratified_summary_only` rows (`rho=NULL, applicable=NULL`), `72` `injected_fault_benchmark` rows (`8` continuous sources × `3` fault tags × `3` chosen magnitudes, `BENCHMARK_SEED = 42`), and `1` `skipped_intermittent` row (`PH-01-DG1`).
+  - *Internal injected-fault validation on KCT Powerhouse 1 data. Not comparable to the POC's F1 = 0.9524. Injected faults are easier than real faults; results are likely optimistic and depend on chosen magnitudes.*
+  - Targeted tests (`pytest tests/test_twin_fairness_audit.py -q`): **3 passed**.
+
 ---
 
 ## Gate 4 — Advisory What-If: Power-Factor Correction

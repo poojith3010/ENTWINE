@@ -76,4 +76,10 @@
 - **What:** Verified across all 9 sources in `twin_state_history`: `power_factor_pct` uses percent `[-99.90, +99.9999]`. Positive lagging values `0 < power_factor_pct <= 100` convert to `PF_before = power_factor_pct / 100.0`; negative/zero values (leading/export PF on block panels), `> 100`, `NULL`, or `real_power_kw < 0` are excluded and itemized in `excluded` with exact reasons instead of being filled or rectified.
 - **Why:** Shunt capacitive kVAR compensation (`Q_cap = P * (tan φ₁ − tan φ₂)`) applies strictly to positive lagging loads; never fabricates values.
 
+## D3.5 — Internal injected-fault benchmark configuration (`models/cafa_fairness_audit.py`, `twin/config.py`)
+- **What:** Replaced `blocked_missing_spec` in `cafa_audit_results`:
+  - `separability_ratio = anomaly σ / normal σ` matches `cafa-kct-powerhouse.ipynb` Cell 01 L284–289 & Cell 02 L310–315. Real unlabelled Powerhouse 1 data uses `status = 'stratified_summary_only'` (`rho = NULL`, `applicable = NULL`) because `interval_telemetry` lacks ground-truth labels and rule-derived labels are excluded.
+  - Added an internal in-memory `injected_fault_benchmark` (`BENCHMARK_SEED = 42`, `5` blocks × `8` intervals = `40` intervals on the chronologically last `20%` holdout, skipping `PH-01-DG1` due to intermittent operation). Because the notebooks do not define injection magnitudes, three explicit chosen levels per tag are set in `twin/config.py`: `power_zscore` `(1.5, 2.5, 4.0)` scaling power & current/apparent power consistently, `freq_deviation` `(0.5, 1.5, 3.0)` Hz shift, and `poor_pf` `(0.75, 0.55, 0.35)` multiplicative PF drop raising current/apparent power inversely.
+- **Why:** Provides reproducible, leakage-free sensitivity & separability diagnostics without claiming equivalence to POC `F1 = 0.9524` or `ρ = 1.34`.
+
 
