@@ -21,6 +21,15 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+# Ensure localhost API and Gradio startup self-checks bypass any system HTTP proxy.
+for _np_var in ("NO_PROXY", "no_proxy"):
+    _existing = os.environ.get(_np_var, "")
+    _parts = [p.strip() for p in _existing.split(",") if p.strip()]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _parts:
+            _parts.append(_host)
+    os.environ[_np_var] = ",".join(_parts)
+
 import gradio as gr
 import httpx
 import plotly.graph_objects as go
