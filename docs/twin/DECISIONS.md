@@ -40,3 +40,16 @@
 ## D1.4 — Continuous aggregates and baseline derivation (`twin/baseline.py`)
 - **What:** Created `cagg_telemetry_1h` (70,598 rows) and `cagg_telemetry_1d` (3,033 rows) using `AVG/MIN/MAX` for instantaneous metrics and `last(col, ts)` for cumulative energy counters. Extended `baseline_parameters` with `measurement_source_id` and `content_hash`, and derived IST hour-of-week `p10/p50/p90` (`real_power_kw`) + `p05/p50/p95` (`power_factor_pct`) from each source's chronologically first 80% (`BASELINE_MIN_OBS_PER_SLOT = 20`; all 8 non-`DG_1` sources had `168/168` slots populated with `min_slot_obs >= 136`; `DG_1` excluded).
 - **Why:** Avoids averaging cumulative energy counters and prevents train/test leakage into the tail 20% evaluation period.
+
+## D2.1 — Exact `NUMERIC` precision preservation & DDL fix for `twin_energy_balance`
+- **What:** Created `migrations/004_twin_shadow_state.sql` with exact `NUMERIC(12,4)` / `NUMERIC(16,4)` / `NUMERIC(10,4)` column types copied from `interval_telemetry`. Changed `twin_energy_balance` primary key from `(time)` (as sketched in brief §6.2.1) to `PRIMARY KEY (time, hypothesis)`, and added `PRIMARY KEY (time, measurement_source_id, check_name)` on `twin_checks`.
+- **Why:** Storing two hypotheses (`blocks_plus_ltg_excl_ups` and `blocks_plus_ltg_incl_ups`) per timestamp requires `(time, hypothesis)` as PK, and composite PKs ensure idempotent re-runs without duplicate rows.
+
+## D2.2 — Disabling apparent-power checks on PH-01 replay & leaving `active_alarm_count = NULL`
+- **What:** Disabled `s_ge_p`, `pf_consistency`, and `s_from_vi` in default replay config (`ENABLE_APPARENT_POWER_CHECKS = False`) while keeping their implementations tested in `tests/test_twin_checks.py`. Left `twin_state.active_alarm_count` as `NULL`.
+- **Why:** Empirical profiling (`docs/twin/CHECKS.md`) showed `apparent_power_kva` is `0.0000` on all `229,179` block rows and `NULL` on `MAIN_VCB`/`DG_1`. Similarly, `operational_events.active` is `NULL` on `alarm_history`/`event`/`incident` and only populated on `3` single-day `alarm_status` snapshots (`2026-01-28`), so per-tick active alarm counts across 2025 cannot be established without fabrication.
+
+## D2.3 — Batched replay & `DG_1` `source_ended` semantics
+- **What:** `twin/sync/loop.py` processes ticks chronologically and commits batches of `SYNC_BATCH_SIZE = 96` ticks at `speed=0` (flushing every tick when `speed > 0`). When `tick.time > adapter.last_timestamp(source)`, `twin_state.source_status` transitions to `'source_ended'` without altering `data_quality_flag` or raising fail/stale alerts.
+- **Why:** Preserves tick-by-tick ordering and check causality while making full 281,987-row replays complete in ~66 s.
+

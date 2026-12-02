@@ -37,3 +37,21 @@
   - `python -m ingestion.run --validate`: **15/15 passed**.
   - `python -m twin.reconcile`: reported `2,130` daily report comparisons and `31,284` `MAIN_VCB` vs block-sum intervals (mean `MAIN_VCB` `466.180 kW` vs mean 6-block sum `54.661 kW`; unexplained residual `411.519 kW`, never forced to zero).
 
+---
+
+## Gate 2 — Shadow State and Sync Loop
+
+- **Date:** 2026-12-02
+- **Status:** **PASS**
+- **What was done:**
+  1. Applied `migrations/004_twin_shadow_state.sql` (`twin_state`, `twin_state_history` hypertable, `twin_sync_runs`, `twin_checks`, `twin_energy_balance`).
+  2. Implemented `SourceAdapter` protocol (`twin/adapters/base.py`), `ReplayAdapter` (`twin/adapters/replay.py`), empirical quality/physics checks (`twin/sync/checks.py`, documented in `docs/twin/CHECKS.md`), system energy balance (`twin/balance.py`), batched sync loop (`twin/sync/loop.py`, `twin/sync/state.py`), parity verifier (`twin/parity.py`), and worker CLI (`twin/worker.py`).
+  3. Implemented Phase 2 FastAPI v2 endpoints (`/state`, `/state/{asset_code}`, `/history/{asset_code}`, `/checks`, `/energy-balance`, `/sync/start`, `/sync/stop`, `/sync/status`, `/stream` SSE) in `api/twin_v2.py` + `api/db.py`.
+- **Gate 2 checks:**
+  - Full replay #1 (`speed=0`): `ticks=33,835`, `rows=281,987`, `checks_flagged=22,792`, `balance_rows=65,796` in `66.04s`.
+  - Full replay #2 (`speed=0`): `ticks=33,835`, `rows=281,987` in `66.73s`; R6 content hashes **identical across all 9 sources**.
+  - `python -m twin.parity`: **PASS for R1–R7 on all 9 sources** (`1,000/1,000` raw spot checks per source; `R5 scope parity = True`, `9` `twin_state` rows, `0` out-of-scope rows). Report in `docs/twin/REPLICATION_REPORT.md`.
+  - `DG_1.source_status = 'source_ended'` after replaying past `2025-12-24 09:45 UTC` without fail flags.
+  - `python -m pytest -q`: **84 passed** in `86.42s` (all pre-existing + Phase 0 + Phase 1 + Phase 2 tests).
+
+

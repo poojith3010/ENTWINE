@@ -1,0 +1,114 @@
+"""Integration tests for FastAPI v2 digital twin endpoints and SSE stream."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from api.main import app
+
+
+@pytest.fixture(scope="module")
+def v2_client() -> TestClient:
+    with TestClient(app) as client:
+        yield client
+
+
+def test_v2_state_and_scope_404(v2_client: TestClient) -> None:
+    r_all = v2_client.get("/api/v2/twin/state")
+    assert r_all.status_code == 200
+    items = r_all.json()
+    assert len(items) == 9
+
+    r_legacy = v2_client.get("/api/v2/twin/state/PH-A-MAIN")
+    assert r_legacy.status_code == 200
+    assert r_legacy.json()["asset_code"] == "PH-01-A"
+
+    for bad in ("PH-01-MAIN", "TBD", "NONEXISTENT-999"):
+        r_bad = v2_client.get(f"/api/v2/twin/state/{bad}")
+        assert r_bad.status_code == 404
+
+
+def test_v2_history_cursor_pagination(v2_client: TestClient) -> None:
+    r1 = v2_client.get(
+        "/api/v2/twin/history/PH-01-B",
+        params={"start": "2025-01-25T00:00:00Z", "end": "2025-01-25T05:00:00Z", "limit": 5},
+    )
+    assert r1.status_code == 200
+    p1 = r1.json()
+    assert p1["asset_code"] == "PH-01-B"
+    assert len(p1["items"]) == 5
+    assert p1["next_cursor"] is not None
+
+    r2 = v2_client.get(
+        "/api/v2/twin/history/PH-01-B",
+        params={
+            "start": "2025-01-25T00:00:00Z",
+            "end": "2025-01-25T05:00:00Z",
+            "limit": 5,
+            "cursor": p1["next_cursor"],
+        },
+    )
+    assert r2.status_code == 200
+    p2 = r2.json()
+    assert len(p2["items"]) == 5
+    assert p2["items"][0]["time"] > p1["items"][-1]["time"]
+
+
+def test_v2_checks_and_energy_balance(v2_client: TestClient) -> None:
+    r_chk = v2_client.get("/api/v2/twin/checks", params={"asset_code": "PH-01-A", "limit": 10})
+    assert r_chk.status_code == 200
+    assert isinstance(r_chk.json(), list)
+
+    r_bal = v2_client.get("/api/v2/twin/energy-balance", params={"limit": 10})
+    assert r_bal.status_code == 200
+    rows = r_bal.json()
+    assert len(rows) > 0
+    hyps = {r["hypothesis"] for r in rows}
+    assert "blocks_plus_ltg_excl_ups" in hyps
+    assert "blocks_plus_ltg_incl_ups" in hyps
+
+
+def test_v2_sync_start_stop_status_and_sse_stream(v2_client: TestClient) -> None:
+    # Start a fast bounded replay in the background (non-blocking)
+    t0 = time.monotonic()
+    r_start = v2_client.post(
+        "/api/v2/twin/sync/start",
+        json={
+            "start": "2025-12-31T18:00:00Z",
+            "end": "2026-01-31T11:00:00Z",
+            "speed": 50000.0,
+        },
+    )
+    elapsed = time.monotonic() - t0
+    assert r_start.status_code == 200
+    assert elapsed < 2.0
+    body = r_start.json()
+    assert "sync_run_id" in body
+
+    r_stat = v2_client.get("/api/v2/twin/sync/status")
+    assert r_stat.status_code == 200
+    assert "status" in r_stat.json()
+
+    # Verify SSE emits twin_state event
+    with v2_client.stream("GET", "/api/v2/twin/stream?poll_interval_sec=0.1&max_events=1") as resp:
+        assert resp.status_code == 200
+        text_body = "".join(resp.iter_text())
+        assert "event: twin_state" in text_body
+
+    r_stop = v2_client.post("/api/v2/twin/sync/stop")
+    assert r_stop.status_code == 200
+
+    # Ensure twin_state is restored to dataset end for R4 parity checks
+    from twin.adapters.replay import ReplayAdapter
+    from twin.sync.loop import run_sync
+    from datetime import datetime, timezone
+
+    run_sync(
+        adapter=ReplayAdapter(),
+        start=datetime(2025, 12, 31, 18, 0, tzinfo=timezone.utc),
+        end=None,
+        speed_factor=0.0,
+    )

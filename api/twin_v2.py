@@ -1,0 +1,469 @@
+"""FastAPI v2 router for ENTWINE digital twin state, checks, balance, sync, and SSE."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.db import PROJECT_ROOT, SESSION_FACTORY, get_db
+from models.twin_data_connector import INTERVAL_METRIC_COLUMNS
+from registry.resolve import is_in_scope_asset, resolve_asset_code
+
+router = APIRouter(prefix="/api/v2/twin", tags=["twin-v2"])
+
+_REPLAY_PROC: subprocess.Popen[bytes] | None = None
+_ACTIVE_SYNC_RUN_ID: str | None = None
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return _ensure_utc(dt).isoformat()  # type: ignore[union-attr]
+
+
+def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            out[k] = _iso_utc(v)
+        elif isinstance(v, uuid.UUID):
+            out[k] = str(v)
+        elif hasattr(v, "__float__") and not isinstance(v, (int, bool)):
+            out[k] = float(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve_in_scope_or_404(asset_code: str) -> str:
+    canonical = resolve_asset_code(asset_code)
+    if not is_in_scope_asset(canonical):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Asset '{asset_code}' (resolved='{canonical}') is unknown or out of scope "
+                "for the Powerhouse 1 digital twin."
+            ),
+        )
+    return canonical
+
+
+class SyncStartRequest(BaseModel):
+    start: datetime | None = None
+    end: datetime | None = None
+    speed: float = Field(default=0.0, ge=0.0)
+
+
+@router.get("/state")
+async def get_all_twin_state(db: AsyncSession = Depends(get_db)) -> list[dict[str, Any]]:
+    """Return latest ``twin_state`` rows for all nine in-scope sources."""
+    cols_sql = ", ".join(f"ts.{c}" for c in INTERVAL_METRIC_COLUMNS)
+    query = text(
+        f"""
+        SELECT
+            ts.measurement_source_id,
+            ms.source_name,
+            ms.entwine_asset_code AS asset_code,
+            ts.asset_kind,
+            ts.source_mode,
+            ts.as_of_time,
+            {cols_sql},
+            ts.expected_real_power_kw,
+            ts.expected_basis,
+            ts.residual_kw,
+            ts.health_score,
+            ts.staleness_sec,
+            ts.data_quality_flag,
+            ts.source_status,
+            ts.active_alarm_count,
+            ts.sync_run_id,
+            ts.updated_at
+        FROM twin_state ts
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = ts.measurement_source_id
+        ORDER BY ts.measurement_source_id ASC
+        """
+    )
+    try:
+        res = await db.execute(query)
+        rows = [_serialize_row(dict(r)) for r in res.mappings().all()]
+        return rows
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.get("/state/{asset_code}")
+async def get_asset_twin_state(
+    asset_code: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return latest ``twin_state`` for one in-scope asset (accepts legacy ``PH-A-MAIN``)."""
+    canonical = _resolve_in_scope_or_404(asset_code)
+    cols_sql = ", ".join(f"ts.{c}" for c in INTERVAL_METRIC_COLUMNS)
+    query = text(
+        f"""
+        SELECT
+            ts.measurement_source_id,
+            ms.source_name,
+            ms.entwine_asset_code AS asset_code,
+            ts.asset_kind,
+            ts.source_mode,
+            ts.as_of_time,
+            {cols_sql},
+            ts.expected_real_power_kw,
+            ts.expected_basis,
+            ts.residual_kw,
+            ts.health_score,
+            ts.staleness_sec,
+            ts.data_quality_flag,
+            ts.source_status,
+            ts.active_alarm_count,
+            ts.sync_run_id,
+            ts.updated_at
+        FROM twin_state ts
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = ts.measurement_source_id
+        WHERE ms.entwine_asset_code = :asset_code
+        """
+    )
+    try:
+        res = await db.execute(query, {"asset_code": canonical})
+        row = res.mappings().first()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No twin_state row yet for '{canonical}'. Run a replay first.",
+        )
+    return _serialize_row(dict(row))
+
+
+@router.get("/history/{asset_code}")
+async def get_twin_history(
+    asset_code: str,
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=5000),
+    cursor: datetime | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return replicated ``twin_state_history`` rows with time-range + cursor pagination."""
+    canonical = _resolve_in_scope_or_404(asset_code)
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    cursor_utc = _ensure_utc(cursor)
+    if start_utc is not None and end_utc is not None and start_utc > end_utc:
+        raise HTTPException(status_code=422, detail="start must be <= end.")
+
+    cols_sql = ", ".join(f"h.{c}" for c in INTERVAL_METRIC_COLUMNS)
+    query = text(
+        f"""
+        SELECT
+            h.time,
+            h.measurement_source_id,
+            ms.entwine_asset_code AS asset_code,
+            {cols_sql},
+            h.expected_real_power_kw,
+            h.expected_basis,
+            h.residual_kw,
+            h.data_quality_flag,
+            h.sync_run_id
+        FROM twin_state_history h
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = h.measurement_source_id
+        WHERE ms.entwine_asset_code = :asset_code
+          AND (CAST(:start_ts AS TIMESTAMPTZ) IS NULL OR h.time >= CAST(:start_ts AS TIMESTAMPTZ))
+          AND (CAST(:end_ts AS TIMESTAMPTZ) IS NULL OR h.time <= CAST(:end_ts AS TIMESTAMPTZ))
+          AND (CAST(:cursor_ts AS TIMESTAMPTZ) IS NULL OR h.time > CAST(:cursor_ts AS TIMESTAMPTZ))
+        ORDER BY h.time ASC
+        LIMIT :limit_plus_one
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {
+                "asset_code": canonical,
+                "start_ts": start_utc,
+                "end_ts": end_utc,
+                "cursor_ts": cursor_utc,
+                "limit_plus_one": limit + 1,
+            },
+        )
+        rows = [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = items[-1]["time"] if (has_more and items) else None
+    return {
+        "asset_code": canonical,
+        "count": len(items),
+        "next_cursor": next_cursor,
+        "items": items,
+    }
+
+
+@router.get("/checks")
+async def get_twin_checks(
+    asset_code: str | None = Query(default=None),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=5000),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return warn/fail quality and physics check results."""
+    canonical = _resolve_in_scope_or_404(asset_code) if asset_code else None
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    query = text(
+        """
+        SELECT
+            tc.time,
+            tc.measurement_source_id,
+            ms.entwine_asset_code AS asset_code,
+            tc.check_name,
+            tc.status,
+            tc.observed,
+            tc.threshold,
+            tc.detail,
+            tc.sync_run_id
+        FROM twin_checks tc
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = tc.measurement_source_id
+        WHERE (CAST(:asset_code AS TEXT) IS NULL OR ms.entwine_asset_code = CAST(:asset_code AS TEXT))
+          AND (CAST(:start_ts AS TIMESTAMPTZ) IS NULL OR tc.time >= CAST(:start_ts AS TIMESTAMPTZ))
+          AND (CAST(:end_ts AS TIMESTAMPTZ) IS NULL OR tc.time <= CAST(:end_ts AS TIMESTAMPTZ))
+        ORDER BY tc.time DESC, tc.measurement_source_id ASC
+        LIMIT :limit
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {
+                "asset_code": canonical,
+                "start_ts": start_utc,
+                "end_ts": end_utc,
+                "limit": limit,
+            },
+        )
+        return [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.get("/energy-balance")
+async def get_energy_balance(
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=5000),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return system-level energy balance rows for both unconfirmed hypotheses."""
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    query = text(
+        """
+        SELECT
+            time, hypothesis, main_vcb_kw, children_kw,
+            residual_kw, residual_pct, children_present, children_expected, sync_run_id
+        FROM twin_energy_balance
+        WHERE (CAST(:start_ts AS TIMESTAMPTZ) IS NULL OR time >= CAST(:start_ts AS TIMESTAMPTZ))
+          AND (CAST(:end_ts AS TIMESTAMPTZ) IS NULL OR time <= CAST(:end_ts AS TIMESTAMPTZ))
+        ORDER BY time DESC, hypothesis ASC
+        LIMIT :limit
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {"start_ts": start_utc, "end_ts": end_utc, "limit": limit},
+        )
+        return [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.post("/sync/start")
+async def start_twin_sync(request: SyncStartRequest) -> dict[str, Any]:
+    """Launch ``python -m twin.worker replay`` in a background subprocess and return immediately."""
+    global _REPLAY_PROC, _ACTIVE_SYNC_RUN_ID
+
+    if _REPLAY_PROC is not None and _REPLAY_PROC.poll() is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Replay worker is already running.",
+        )
+
+    sync_run_id = str(uuid.uuid4())
+    cmd = [
+        sys.executable,
+        "-m",
+        "twin.worker",
+        "replay",
+        "--speed",
+        str(request.speed),
+        "--sync-run-id",
+        sync_run_id,
+    ]
+    if request.start is not None:
+        cmd.extend(["--start", _iso_utc(request.start) or ""])
+    if request.end is not None:
+        cmd.extend(["--end", _iso_utc(request.end) or ""])
+
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    _REPLAY_PROC = subprocess.Popen(cmd, cwd=str(Path(PROJECT_ROOT)), env=env)
+    _ACTIVE_SYNC_RUN_ID = sync_run_id
+    return {
+        "sync_run_id": sync_run_id,
+        "status": "starting",
+        "speed": request.speed,
+        "pid": _REPLAY_PROC.pid,
+    }
+
+
+@router.post("/sync/stop")
+async def stop_twin_sync(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Terminate the active replay subprocess if running and report sync status."""
+    global _REPLAY_PROC
+    stopped_proc = False
+    if _REPLAY_PROC is not None and _REPLAY_PROC.poll() is None:
+        _REPLAY_PROC.terminate()
+        try:
+            _REPLAY_PROC.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _REPLAY_PROC.kill()
+        stopped_proc = True
+
+    if stopped_proc and _ACTIVE_SYNC_RUN_ID:
+        try:
+            await db.execute(
+                text(
+                    """
+                    UPDATE twin_sync_runs
+                    SET status = 'stopped', finished_at = now()
+                    WHERE sync_run_id = CAST(:rid AS UUID) AND status = 'running'
+                    """
+                ),
+                {"rid": _ACTIVE_SYNC_RUN_ID},
+            )
+            await db.commit()
+        except SQLAlchemyError:
+            await db.rollback()
+
+    return await get_twin_sync_status(db=db)
+
+
+@router.get("/sync/status")
+async def get_twin_sync_status(db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Return the latest ``twin_sync_runs`` row plus worker liveness."""
+    proc_alive = _REPLAY_PROC is not None and _REPLAY_PROC.poll() is None
+    try:
+        res = await db.execute(
+            text(
+                """
+                SELECT sync_run_id, adapter, source_mode, speed_factor,
+                       range_start, range_end, status, rows_applied, config,
+                       started_at, finished_at, error
+                FROM twin_sync_runs
+                ORDER BY started_at DESC NULLS LAST
+                LIMIT 1
+                """
+            )
+        )
+        row = res.mappings().first()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+    if row is None:
+        return {
+            "sync_run_id": _ACTIVE_SYNC_RUN_ID,
+            "status": "running" if proc_alive else "idle",
+            "worker_alive": proc_alive,
+        }
+    out = _serialize_row(dict(row))
+    out["worker_alive"] = proc_alive
+    return out
+
+
+@router.get("/stream")
+async def stream_twin_state(
+    poll_interval_sec: float = Query(default=0.5, ge=0.1, le=10.0),
+    max_events: int | None = Query(default=None, ge=1, le=1000),
+) -> StreamingResponse:
+    """Server-Sent Events stream of ``twin_state`` updates during replay."""
+
+    async def _event_gen():
+        last_marker: tuple[str | None, str | None] | None = None
+        emitted = 0
+        while True:
+            async with SESSION_FACTORY() as session:
+                res = await session.execute(
+                    text(
+                        """
+                        SELECT
+                            ts.measurement_source_id,
+                            ms.entwine_asset_code AS asset_code,
+                            ts.as_of_time,
+                            ts.real_power_kw,
+                            ts.power_factor_pct,
+                            ts.expected_real_power_kw,
+                            ts.residual_kw,
+                            ts.data_quality_flag,
+                            ts.source_status,
+                            ts.updated_at
+                        FROM twin_state ts
+                        JOIN measurement_sources ms
+                          ON ms.measurement_source_id = ts.measurement_source_id
+                        ORDER BY ts.measurement_source_id ASC
+                        """
+                    )
+                )
+                rows = [_serialize_row(dict(r)) for r in res.mappings().all()]
+
+            max_as_of = max((r.get("as_of_time") or "" for r in rows), default="")
+            max_upd = max((r.get("updated_at") or "" for r in rows), default="")
+            marker = (max_as_of, max_upd)
+            if last_marker is None or marker != last_marker:
+                last_marker = marker
+                payload = json.dumps(
+                    {
+                        "timestamp": _iso_utc(datetime.now(timezone.utc)),
+                        "assets": rows,
+                    }
+                )
+                yield f"event: twin_state\ndata: {payload}\n\n"
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    break
+            else:
+                yield ": keepalive\n\n"
+
+            await asyncio.sleep(poll_interval_sec)
+
+    return StreamingResponse(_event_gen(), media_type="text/event-stream")
