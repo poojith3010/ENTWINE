@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 from twin.adapters.replay import ReplayAdapter
+from twin.jobs import process_jobs
 from twin.sync.loop import run_sync
 
 
@@ -33,6 +34,7 @@ def main() -> int:
 
     p_jobs = sub.add_parser("jobs", help="Run async twin_jobs polling worker")
     p_jobs.add_argument("--once", action="store_true", help="Process queued jobs once and exit")
+    p_jobs.add_argument("--max-jobs", type=int, default=None, help="Maximum jobs to process")
 
     args = parser.parse_args()
     logging.basicConfig(
@@ -60,8 +62,11 @@ def main() -> int:
         return 0
 
     if args.command == "jobs":
-        print("twin_jobs worker will be activated in Phase 3.")
-        return 0
+        outcomes = process_jobs(once=args.once, max_jobs=args.max_jobs)
+        done = sum(1 for o in outcomes if o["status"] == "done")
+        failed = sum(1 for o in outcomes if o["status"] == "failed")
+        print(f"Jobs processed={len(outcomes)} done={done} failed={failed}")
+        return 0 if failed == 0 else 1
 
     return 1
 

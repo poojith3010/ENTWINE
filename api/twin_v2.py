@@ -467,3 +467,345 @@ async def stream_twin_state(
             await asyncio.sleep(poll_interval_sec)
 
     return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+
+# ── Phase 3: Intelligence, Jobs, Models, and Audit endpoints ──────────────────
+
+
+@router.get("/anomalies")
+async def list_twin_anomalies(
+    asset_code: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
+    explanation_status: str | None = Query(default=None),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=2000),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """List CAFA anomaly episodes across in-scope meters and equipment."""
+    canonical = _resolve_in_scope_or_404(asset_code) if asset_code else None
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    query = text(
+        """
+        SELECT
+            ae.anomaly_id,
+            ae.time,
+            ae.meter_id,
+            ae.measurement_source_id,
+            ms.source_name,
+            COALESCE(ms.entwine_asset_code, ae.asset_code) AS asset_code,
+            ae.detector_type,
+            ae.start_time,
+            ae.end_time,
+            ae.peak_time,
+            ae.severity,
+            ae.anomaly_score,
+            ae.peak_residual_kw,
+            ae.correlated_event_ids,
+            ae.explanation_status,
+            ae.model_id,
+            ae.status,
+            ae.natural_language_explanation
+        FROM anomaly_events ae
+        LEFT JOIN measurement_sources ms
+          ON ms.measurement_source_id = ae.measurement_source_id
+        WHERE (CAST(:asset_code AS TEXT) IS NULL OR ms.entwine_asset_code = CAST(:asset_code AS TEXT) OR ae.asset_code = CAST(:asset_code AS TEXT))
+          AND (CAST(:severity AS TEXT) IS NULL OR ae.severity = CAST(:severity AS TEXT))
+          AND (CAST(:expl_status AS TEXT) IS NULL OR ae.explanation_status = CAST(:expl_status AS TEXT))
+          AND (CAST(:start_ts AS TIMESTAMPTZ) IS NULL OR COALESCE(ae.start_time, ae.time) >= CAST(:start_ts AS TIMESTAMPTZ))
+          AND (CAST(:end_ts AS TIMESTAMPTZ) IS NULL OR COALESCE(ae.end_time, ae.time) <= CAST(:end_ts AS TIMESTAMPTZ))
+        ORDER BY COALESCE(ae.peak_time, ae.time) DESC, ae.anomaly_id DESC
+        LIMIT :limit
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {
+                "asset_code": canonical,
+                "severity": severity,
+                "expl_status": explanation_status,
+                "start_ts": start_utc,
+                "end_ts": end_utc,
+                "limit": limit,
+            },
+        )
+        return [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.get("/anomalies/{anomaly_id}")
+async def get_twin_anomaly_detail(
+    anomaly_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return full episode details, observed vs counterfactual tensors, causal graph, and alert."""
+    query = text(
+        """
+        SELECT
+            ae.*,
+            ms.source_name,
+            COALESCE(ms.entwine_asset_code, ae.asset_code) AS resolved_asset_code
+        FROM anomaly_events ae
+        LEFT JOIN measurement_sources ms
+          ON ms.measurement_source_id = ae.measurement_source_id
+        WHERE ae.anomaly_id = :aid
+        """
+    )
+    try:
+        res = await db.execute(query, {"aid": anomaly_id})
+        row = res.mappings().first()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Anomaly {anomaly_id} not found.")
+
+    payload = _serialize_row(dict(row))
+    if payload.get("resolved_asset_code"):
+        payload["asset_code"] = payload.pop("resolved_asset_code")
+    else:
+        payload.pop("resolved_asset_code", None)
+
+    corr_ids = row.get("correlated_event_ids") or []
+    linked_events: list[dict[str, Any]] = []
+    if corr_ids:
+        try:
+            ev_res = await db.execute(
+                text(
+                    """
+                    SELECT event_id, event_class, alarm_name, event_type,
+                           condition_text, start_time_ist, end_time_ist
+                    FROM operational_events
+                    WHERE event_id = ANY(:eids)
+                    ORDER BY start_time_ist ASC NULLS LAST
+                    """
+                ),
+                {"eids": list(corr_ids)},
+            )
+            linked_events = [_serialize_row(dict(r)) for r in ev_res.mappings().all()]
+        except SQLAlchemyError:
+            linked_events = []
+    payload["linked_operational_events"] = linked_events
+    return payload
+
+
+@router.post("/anomalies/{anomaly_id}/explain", status_code=status.HTTP_202_ACCEPTED)
+async def request_anomaly_explanation(
+    anomaly_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Queue an async GrCF + GridReason job for ``anomaly_id`` (returns HTTP 202)."""
+    try:
+        ep_res = await db.execute(
+            text(
+                """
+                SELECT anomaly_id, measurement_source_id, asset_code,
+                       observed_window, explanation_status
+                FROM anomaly_events
+                WHERE anomaly_id = :aid
+                """
+            ),
+            {"aid": anomaly_id},
+        )
+        ep = ep_res.mappings().first()
+        if ep is None:
+            raise HTTPException(status_code=404, detail=f"Anomaly {anomaly_id} not found.")
+        if ep["observed_window"] is None or ep["measurement_source_id"] is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Anomaly {anomaly_id} has no observed_window for GrCF explanation.",
+            )
+
+        ms_id = int(ep["measurement_source_id"])
+        grcf_res = await db.execute(
+            text(
+                """
+                SELECT model_id
+                FROM model_registry
+                WHERE measurement_source_id = :ms_id
+                  AND model_kind = 'grcf'
+                  AND is_active = TRUE
+                LIMIT 1
+                """
+            ),
+            {"ms_id": ms_id},
+        )
+        if grcf_res.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"No active GrCF model registered for {ep['asset_code']}.",
+            )
+
+        existing_res = await db.execute(
+            text(
+                """
+                SELECT job_id, status
+                FROM twin_jobs
+                WHERE kind = 'grcf_explain'
+                  AND status IN ('queued', 'running')
+                  AND (params->>'anomaly_id')::bigint = :aid
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"aid": anomaly_id},
+        )
+        existing = existing_res.mappings().first()
+        if existing is not None:
+            return {
+                "job_id": str(existing["job_id"]),
+                "status": str(existing["status"]),
+                "anomaly_id": anomaly_id,
+                "reused": True,
+            }
+
+        job_id = str(uuid.uuid4())
+        params = json.dumps(
+            {
+                "anomaly_id": anomaly_id,
+                "measurement_source_id": ms_id,
+                "asset_code": str(ep["asset_code"] or ""),
+            }
+        )
+        await db.execute(
+            text(
+                """
+                INSERT INTO twin_jobs (job_id, kind, status, params)
+                VALUES (CAST(:jid AS uuid), 'grcf_explain', 'queued', CAST(:params AS jsonb))
+                """
+            ),
+            {"jid": job_id, "params": params},
+        )
+        await db.execute(
+            text(
+                """
+                UPDATE anomaly_events
+                SET explanation_status = 'queued'
+                WHERE anomaly_id = :aid
+                """
+            ),
+            {"aid": anomaly_id},
+        )
+        await db.commit()
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "anomaly_id": anomaly_id,
+            "reused": False,
+        }
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.get("/jobs/{job_id}")
+async def get_twin_job(
+    job_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return status and result reference for an async twin background job."""
+    try:
+        parsed = uuid.UUID(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid job_id UUID: {job_id}") from exc
+
+    try:
+        res = await db.execute(
+            text(
+                """
+                SELECT job_id, kind, status, params, result_ref, error,
+                       created_at, started_at, finished_at
+                FROM twin_jobs
+                WHERE job_id = CAST(:jid AS uuid)
+                """
+            ),
+            {"jid": str(parsed)},
+        )
+        row = res.mappings().first()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
+    return _serialize_row(dict(row))
+
+
+@router.get("/models")
+async def list_twin_models(
+    active_only: bool = Query(default=True),
+    asset_code: str | None = Query(default=None),
+    model_kind: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return registered per-asset CAFA and GrCF models and metrics."""
+    canonical = _resolve_in_scope_or_404(asset_code) if asset_code else None
+    query = text(
+        """
+        SELECT
+            mr.model_id,
+            mr.measurement_source_id,
+            ms.source_name,
+            ms.entwine_asset_code AS asset_code,
+            mr.model_kind,
+            mr.version,
+            mr.train_start,
+            mr.train_end,
+            mr.feature_list,
+            mr.hyperparams,
+            mr.metrics,
+            mr.artifact_path,
+            mr.artifact_sha256,
+            mr.git_commit,
+            mr.created_at,
+            mr.is_active
+        FROM model_registry mr
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = mr.measurement_source_id
+        WHERE (NOT :active_only OR mr.is_active = TRUE)
+          AND (CAST(:asset_code AS TEXT) IS NULL OR ms.entwine_asset_code = CAST(:asset_code AS TEXT))
+          AND (CAST(:model_kind AS TEXT) IS NULL OR mr.model_kind = CAST(:model_kind AS TEXT))
+        ORDER BY mr.measurement_source_id ASC, mr.model_kind ASC, mr.created_at DESC
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {
+                "active_only": active_only,
+                "asset_code": canonical,
+                "model_kind": model_kind,
+            },
+        )
+        return [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.get("/audit/cafa")
+async def get_cafa_audit_results(
+    asset_code: str | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    """Return stratified CAFA out-of-sample metrics and audit gate status."""
+    canonical = _resolve_in_scope_or_404(asset_code) if asset_code else None
+    query = text(
+        """
+        SELECT
+            audit_id, measurement_source_id, asset_code, stratum,
+            rho, applicable, fault_metrics, recall_disparity,
+            n_samples, status, detail, created_at
+        FROM cafa_audit_results
+        WHERE (CAST(:asset_code AS TEXT) IS NULL OR asset_code = CAST(:asset_code AS TEXT))
+        ORDER BY measurement_source_id ASC NULLS LAST, asset_code ASC, audit_id ASC
+        """
+    )
+    try:
+        res = await db.execute(query, {"asset_code": canonical})
+        return [_serialize_row(dict(r)) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc

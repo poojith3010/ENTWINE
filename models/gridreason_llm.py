@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, cast
 
@@ -54,20 +55,26 @@ class AnomalyEvent:
     """Database representation of an uninterpreted anomaly event."""
 
     event_time: pd.Timestamp
-    meter_id: int
+    meter_id: int | None
     detector_type: str
     counterfactual_data: np.ndarray
+    observed_window: np.ndarray | None = None
+    anomaly_id: int | None = None
+    asset_code: str | None = None
+    linked_events: tuple[str, ...] = ()
+    feature_names: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
 class StateDelta:
-    """Deterministic summary of expected-versus-counterfactual changes."""
+    """Deterministic summary of observed-versus-counterfactual changes."""
 
     feature: str
     expected: float
     counterfactual: float
     delta: float
     relative_percent: float
+    observed: float | None = None
 
 
 
@@ -93,14 +100,94 @@ def ensure_explanation_column(connection: Connection) -> None:
 
 
 
+def _decode_tensor_payload(
+    payload: Any,
+) -> tuple[np.ndarray, tuple[str, ...] | None]:
+    """Decode a stored JSON tensor (either list[list] or {'features', 'values'})."""
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    feature_names: tuple[str, ...] | None = None
+    if isinstance(payload, dict) and "values" in payload:
+        raw_features = payload.get("features")
+        if isinstance(raw_features, (list, tuple)) and raw_features:
+            feature_names = tuple(str(col) for col in raw_features)
+        tensor = np.asarray(payload["values"], dtype=np.float64)
+    else:
+        tensor = np.asarray(payload, dtype=np.float64)
+    if tensor.ndim != 2 or tensor.shape[0] == 0:
+        raise ValueError("tensor payload must be a non-empty 2D array.")
+    return tensor, feature_names
+
+
+def fetch_linked_operational_events(
+    connection: Connection,
+    *,
+    event_ids: Sequence[int] | None = None,
+    measurement_source_id: int | None = None,
+    start_time: pd.Timestamp | None = None,
+    end_time: pd.Timestamp | None = None,
+    limit: int = 3,
+) -> tuple[str, ...]:
+    """Fetch concise labels for curated operational_events overlapping an episode."""
+    rows: list[Any] = []
+    if event_ids:
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT event_class, alarm_name, event_type, condition_text
+                    FROM operational_events
+                    WHERE event_id = ANY(:event_ids)
+                    ORDER BY start_time_ist ASC NULLS LAST
+                    LIMIT :lim
+                    """
+                ),
+                {"event_ids": list(event_ids), "lim": limit},
+            ).mappings()
+        )
+    elif measurement_source_id is not None and start_time is not None:
+        win_start = start_time - pd.Timedelta(minutes=30)
+        win_end = (end_time or start_time) + pd.Timedelta(minutes=30)
+        rows = list(
+            connection.execute(
+                text(
+                    """
+                    SELECT event_class, alarm_name, event_type, condition_text
+                    FROM operational_events
+                    WHERE measurement_source_id = :ms_id
+                      AND start_time_ist BETWEEN :win_start AND :win_end
+                    ORDER BY start_time_ist ASC
+                    LIMIT :lim
+                    """
+                ),
+                {
+                    "ms_id": int(measurement_source_id),
+                    "win_start": win_start.to_pydatetime(),
+                    "win_end": win_end.to_pydatetime(),
+                    "lim": limit,
+                },
+            ).mappings()
+        )
+
+    labels: list[str] = []
+    for row in rows:
+        name = row["alarm_name"] or row["event_type"] or row["condition_text"] or row["event_class"]
+        if name:
+            labels.append(str(name).strip())
+    return tuple(labels)
+
+
 def fetch_latest_uninterpreted_event(connection: Connection) -> AnomalyEvent | None:
-    """Fetch and decode the newest anomaly that has no explanation yet."""
+    """Fetch and decode the newest anomaly that has counterfactual data but no explanation."""
     result = connection.execute(
         text(
             """
-            SELECT time, meter_id, detector_type, counterfactual_data
+            SELECT anomaly_id, time, meter_id, measurement_source_id, asset_code,
+                   start_time, end_time, detector_type, counterfactual_data,
+                   observed_window, correlated_event_ids
             FROM anomaly_events
             WHERE natural_language_explanation IS NULL
+              AND counterfactual_data IS NOT NULL
             ORDER BY time DESC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -111,29 +198,48 @@ def fetch_latest_uninterpreted_event(connection: Connection) -> AnomalyEvent | N
     if row is None:
         return None
 
-    payload: Any = row["counterfactual_data"]
-    if isinstance(payload, str):
-        payload = json.loads(payload)
-    counterfactual = np.asarray(payload, dtype=np.float64)
-    if counterfactual.ndim != 2 or counterfactual.shape[0] == 0:
-        raise ValueError("counterfactual_data must be a non-empty 2D tensor.")
+    counterfactual, cf_features = _decode_tensor_payload(row["counterfactual_data"])
+    observed_window: np.ndarray | None = None
+    obs_features: tuple[str, ...] | None = None
+    if row["observed_window"] is not None:
+        observed_window, obs_features = _decode_tensor_payload(row["observed_window"])
+
     timestamp = pd.Timestamp(row["time"])
     timestamp = (
         timestamp.tz_localize("UTC")
         if timestamp.tzinfo is None
         else timestamp.tz_convert("UTC")
     )
+    start_ts = pd.Timestamp(row["start_time"]) if row["start_time"] is not None else timestamp
+    end_ts = pd.Timestamp(row["end_time"]) if row["end_time"] is not None else timestamp
+    linked_events = fetch_linked_operational_events(
+        connection,
+        event_ids=row["correlated_event_ids"],
+        measurement_source_id=row["measurement_source_id"],
+        start_time=start_ts,
+        end_time=end_ts,
+    )
     return AnomalyEvent(
         event_time=timestamp,
-        meter_id=int(row["meter_id"]),
+        meter_id=int(row["meter_id"]) if row["meter_id"] is not None else None,
         detector_type=str(row["detector_type"]),
         counterfactual_data=counterfactual,
+        observed_window=observed_window,
+        anomaly_id=int(row["anomaly_id"]) if row["anomaly_id"] is not None else None,
+        asset_code=str(row["asset_code"]) if row["asset_code"] is not None else None,
+        linked_events=linked_events,
+        feature_names=obs_features or cf_features,
     )
 
 
 
-def _feature_names(feature_count: int) -> tuple[str, ...]:
+def _feature_names(
+    feature_count: int,
+    feature_names: Sequence[str] | None = None,
+) -> tuple[str, ...]:
     """Return stable names for the stored tensor width."""
+    if feature_names is not None and len(feature_names) == feature_count:
+        return tuple(str(col) for col in feature_names)
     if feature_count <= len(FEATURE_NAMES):
         return FEATURE_NAMES[:feature_count]
     return FEATURE_NAMES + tuple(
@@ -142,20 +248,47 @@ def _feature_names(feature_count: int) -> tuple[str, ...]:
 
 
 
-def calculate_state_deltas(counterfactual: np.ndarray) -> list[StateDelta]:
-    """Compare each feature with its robust expected-state median baseline.
+def calculate_state_deltas(
+    counterfactual: np.ndarray,
+    observed: np.ndarray | None = None,
+    feature_names: Sequence[str] | None = None,
+) -> list[StateDelta]:
+    """Compare observed state against GrCF counterfactual normal state.
 
-    The anomaly event stores only the generated counterfactual. Therefore the
-    expected state is defined deterministically as the median of each feature
-    across the 16-step counterfactual window, avoiding fabricated operating
-    conditions and making the comparison reproducible.
+    When ``observed`` is provided (Phase 3+ episode path), ``delta`` equals
+    ``observed_mean - counterfactual_mean`` so positive deltas indicate excess
+    over counterfactual normal values. When ``observed`` is omitted (legacy
+    v1 fallback), compares mean against median across the counterfactual window.
     """
-    expected_state = np.nanmedian(counterfactual, axis=0)
-    counterfactual_state = np.nanmean(counterfactual, axis=0)
+    names = _feature_names(counterfactual.shape[1], feature_names=feature_names)
+    cf_mean = np.nanmean(counterfactual, axis=0)
     deltas: list[StateDelta] = []
-    for name, expected, actual in zip(
-        _feature_names(counterfactual.shape[1]), expected_state, counterfactual_state
-    ):
+
+    if observed is not None:
+        if observed.shape != counterfactual.shape:
+            raise ValueError(
+                f"observed shape {observed.shape} must match counterfactual {counterfactual.shape}."
+            )
+        obs_mean = np.nanmean(observed, axis=0)
+        for name, obs_val, cf_val in zip(names, obs_mean, cf_mean):
+            if not np.isfinite(obs_val) or not np.isfinite(cf_val):
+                continue
+            delta = float(obs_val - cf_val)
+            relative = float(100.0 * delta / (abs(cf_val) + 1e-9))
+            deltas.append(
+                StateDelta(
+                    feature=name,
+                    expected=float(cf_val),
+                    counterfactual=float(cf_val),
+                    delta=delta,
+                    relative_percent=relative,
+                    observed=float(obs_val),
+                )
+            )
+        return deltas
+
+    expected_state = np.nanmedian(counterfactual, axis=0)
+    for name, expected, actual in zip(names, expected_state, cf_mean):
         if not np.isfinite(expected) or not np.isfinite(actual):
             continue
         delta = float(actual - expected)
@@ -213,10 +346,20 @@ def build_deterministic_alert(event: AnomalyEvent, deltas: list[StateDelta]) -> 
     )
     if not differences:
         differences = "no finite feature delta available"
+    subject = (
+        f"asset={event.asset_code}"
+        if event.asset_code
+        else f"meter_id={event.meter_id}"
+    )
+    event_note = (
+        f" | linked_events={','.join(event.linked_events[:2])}"
+        if event.linked_events
+        else ""
+    )
     return (
-        f"CAFA/GrCF alert | meter_id={event.meter_id} | "
+        f"CAFA/GrCF alert | {subject} | "
         f"time={event.event_time.isoformat()} | detector={event.detector_type} | "
-        f"observed deviation: {differences}; requires operator review."
+        f"observed deviation: {differences}{event_note}; requires operator review."
     )[:MAX_ALERT_LENGTH]
 
 
@@ -283,24 +426,45 @@ def process_latest_event(
             if event is None:
                 LOGGER.info("No uninterpreted anomaly event found.")
                 return None
-            deltas = calculate_state_deltas(event.counterfactual_data)
-            explanation = generate_explanation(event, deltas, generator)
-            connection.execute(
-                text(
-                    """
-                    UPDATE anomaly_events
-                    SET natural_language_explanation = :explanation
-                    WHERE time = :event_time
-                      AND meter_id = :meter_id
-                      AND natural_language_explanation IS NULL
-                    """
-                ),
-                {
-                    "explanation": explanation,
-                    "event_time": event.event_time.to_pydatetime(),
-                    "meter_id": event.meter_id,
-                },
+            deltas = calculate_state_deltas(
+                event.counterfactual_data,
+                observed=event.observed_window,
+                feature_names=event.feature_names,
             )
+            explanation = generate_explanation(event, deltas, generator)
+            if event.anomaly_id is not None:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE anomaly_events
+                        SET natural_language_explanation = :explanation,
+                            explanation_status = 'done'
+                        WHERE anomaly_id = :anomaly_id
+                          AND natural_language_explanation IS NULL
+                        """
+                    ),
+                    {
+                        "explanation": explanation,
+                        "anomaly_id": event.anomaly_id,
+                    },
+                )
+            else:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE anomaly_events
+                        SET natural_language_explanation = :explanation
+                        WHERE time = :event_time
+                          AND meter_id = :meter_id
+                          AND natural_language_explanation IS NULL
+                        """
+                    ),
+                    {
+                        "explanation": explanation,
+                        "event_time": event.event_time.to_pydatetime(),
+                        "meter_id": event.meter_id,
+                    },
+                )
             LOGGER.info("GridReason explanation saved for event at %s", event.event_time)
             return explanation
     except (SQLAlchemyError, ConnectionError, ValueError, TypeError) as exc:

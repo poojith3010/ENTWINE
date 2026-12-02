@@ -112,3 +112,45 @@ def test_v2_sync_start_stop_status_and_sse_stream(v2_client: TestClient) -> None
         end=None,
         speed_factor=0.0,
     )
+
+
+def test_v2_phase3_models_audit_anomalies_and_explain_jobs(v2_client: TestClient) -> None:
+    r_models = v2_client.get("/api/v2/twin/models")
+    assert r_models.status_code == 200
+    models = r_models.json()
+    assert len(models) >= 17
+    assert any(m["model_kind"] == "cafa" for m in models)
+    assert any(m["model_kind"] == "grcf" for m in models)
+
+    r_audit = v2_client.get("/api/v2/twin/audit/cafa")
+    assert r_audit.status_code == 200
+    audit_rows = r_audit.json()
+    assert len(audit_rows) >= 9
+    assert all(r["status"] == "blocked_missing_spec" for r in audit_rows)
+
+    r_anom = v2_client.get("/api/v2/twin/anomalies", params={"limit": 50})
+    assert r_anom.status_code == 200
+    anomalies = r_anom.json()
+    assert len(anomalies) > 0
+
+    target = next(
+        (a for a in anomalies if a.get("asset_code") != "PH-01-DG1"),
+        anomalies[0],
+    )
+    aid = target["anomaly_id"]
+
+    r_detail = v2_client.get(f"/api/v2/twin/anomalies/{aid}")
+    assert r_detail.status_code == 200
+    detail = r_detail.json()
+    assert detail["anomaly_id"] == aid
+    assert detail["observed_window"] is not None
+
+    r_explain = v2_client.post(f"/api/v2/twin/anomalies/{aid}/explain")
+    assert r_explain.status_code == 202
+    job_payload = r_explain.json()
+    assert job_payload["anomaly_id"] == aid
+    assert "job_id" in job_payload
+
+    r_job = v2_client.get(f"/api/v2/twin/jobs/{job_payload['job_id']}")
+    assert r_job.status_code == 200
+    assert r_job.json()["kind"] == "grcf_explain"

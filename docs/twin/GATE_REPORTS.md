@@ -54,4 +54,27 @@
   - `DG_1.source_status = 'source_ended'` after replaying past `2025-12-24 09:45 UTC` without fail flags.
   - `python -m pytest -q`: **84 passed** in `86.42s` (all pre-existing + Phase 0 + Phase 1 + Phase 2 tests).
 
+---
+
+## Gate 3 — Intelligence Integration (CAFA, GrCF, GridReason, Audit)
+
+- **Date:** 2026-12-02
+- **Status:** **TECHNICAL PASS / BLOCKED ON §11 #1 & #2 FOR REAL `ρ` & `Fault A/B` AUDIT**
+- **What was done:**
+  1. Applied `migrations/005_twin_intelligence_layer.sql` (`model_registry`, evolved `anomaly_events` with `anomaly_events_legacy_backup`, `twin_jobs`, `cafa_audit_results`).
+  2. Split `fit` from `predict` in `models/cafa_detector.py` and `models/grcf_explainer.py`, added `models/registry.py` and `models/train_all.py`, and trained + registered cached models on the first `80%` split of each source (`artifacts/models/<asset_code>/<version>/`, SHA-256 + HEAD SHA).
+  3. Fixed `models/gridreason_llm.py` to compute observed-vs-counterfactual deltas (`observed_mean - counterfactual_mean`) and link overlapping `operational_events` (`±30 min`) without inventing equipment faults.
+  4. Integrated `CachedCafaScorer` (`twin/sync/scoring.py`) into `twin/sync/loop.py`, grouping consecutive flags (`gap <= 1800s`) into `anomaly_events` episodes and queueing top `GRCF_TOP_N = 5` GrCF jobs per GrCF-enabled asset into `twin_jobs`.
+  5. Implemented async `twin/jobs.py` (`python -m twin.worker jobs`), refactored `models/orchestrator.py` to prefer cached models, added Phase 3 v2 endpoints (`/anomalies`, `/anomalies/{id}`, `/anomalies/{id}/explain`, `/jobs/{job_id}`, `/models`, `/audit/cafa`) to `api/twin_v2.py`, and built `models/cafa_fairness_audit.py`.
+- **Gate 3 measured results:**
+  - `python -m models.train_all`: registered `9` active CAFA (`cafa-v1`) models (OOS MAE `0.178`–`1.130 kW` across blocks, `15.131 kW` on `PH-01-MAIN-VCB`, `3.741 kW` on `PH-01-DG1`) and `8` active GrCF (`grcf-v1`) models (`PH-01-MAIN-VCB` omits all-null `apparent_power_kva`; `PH-01-DG1` GrCF skipped cleanly with 0 unflagged 16-step non-null windows).
+  - Full replay (`python -m twin.worker replay`): `33,835` ticks, `281,987` rows in `480.56s`; `259,980` ticks scored with **zero `fit_cafa` calls** at **`1.594 ms/tick`** (`<< 1s`); **`5,256` episodes** upserted across all 9 sources (`100%` with 16-step `observed_window`); `40` GrCF jobs queued (`8` assets × `5`).
+  - `python -m twin.worker jobs --once`: **`40/40` GrCF jobs succeeded (`failed = 0`)** with Granger causal graphs (`16`–`20` edges) and GridReason explanations (`191`–`206` chars) stored on `anomaly_events`.
+  - `python -m models.cafa_fairness_audit`: persisted `54` stratified out-of-sample rows across all `9` sources (`status = 'blocked_missing_spec'`).
+  - `python -m pytest -q`: **`92 passed`** in `111.47s` (all pre-existing + simulator + Phases 0–3 tests).
+- **Section 11 Stop-and-Ask blockers before moving to Phase 4 / closing real-data CAFA audit:**
+  1. **§11.1 — Separability metric `ρ > 1` and `Fault A` / `Fault B` (`models/cafa_fairness_audit.py`):** Neither the notebooks (`cafa-kct-powerhouse.ipynb`, `grcf-kct-powerhouse.ipynb` do not exist in the repo or git history) nor the design docs define the mathematical formula for `ρ > 1` or which curated events/sources constitute `Fault A` vs `Fault B`. Currently real-data audit rows write `status = 'blocked_missing_spec'` with `rho = NULL`. Confirm either the exact `ρ` formula and fault-group definitions, or confirm leaving real-data `cafa_audit_results` in stratified summary / `blocked_missing_spec` mode.
+  2. **§11.2 — Baseline claim `F1 = 0.9524`:** The labeled dataset and random seed cited for `F1 = 0.9524` are not in the repository. Confirm if a curated ground-truth dataset will be supplied, or confirm omitting F1 verification on unlabelled Powerhouse 1 data.
+
+
 

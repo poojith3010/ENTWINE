@@ -22,10 +22,12 @@ from twin.config import (
     BASELINE_EXCLUDED_SOURCES,
     BASELINE_SOURCE_TAG,
     ENABLE_APPARENT_POWER_CHECKS,
+    GRCF_TOP_N,
     MODEL_LOOKBACK_ROWS,
     SYNC_BATCH_SIZE,
 )
 from twin.sync.checks import evaluate_row_checks
+from twin.sync.scoring import CachedCafaScorer, enqueue_top_grcf_jobs
 from twin.sync.state import (
     create_sync_run,
     update_sync_run_progress,
@@ -225,6 +227,7 @@ def run_sync(
     stop_event: Event | None = None,
     batch_size: int = SYNC_BATCH_SIZE,
     tick_scorer: Callable[[int, datetime, deque[dict[str, Any]], dict[str, Any]], None] | None = None,
+    enable_scoring: bool = True,
 ) -> SyncResult:
     """Execute the twin sync loop over ``adapter`` and persist shadow state."""
     t0 = time_mod.monotonic()
@@ -264,6 +267,9 @@ def run_sync(
         how_p50, baseline_windows = _load_baselines(conn, source_ids)
         events_meta = _operational_events_summary(conn, source_ids)
         contexts, prev_obs, existing_state = _load_prior_context(conn, sources, start)
+        cafa_scorer = CachedCafaScorer(conn) if enable_scoring else None
+        if cafa_scorer is not None and cafa_scorer.has_models and start is not None:
+            cafa_scorer.seed_context(conn, start)
 
         state_map: dict[int, dict[str, Any]] = {}
         for s in sources:
@@ -297,12 +303,19 @@ def run_sync(
         prev_tick_ts: datetime | None = None
         effective_batch = 1 if speed_factor > 0 else max(1, batch_size)
 
+        queued_jobs_count = 0
+
         def _flush_batch(final_status: str = "running", finished_at: datetime | None = None) -> None:
-            nonlocal rows_replicated, checks_flagged, balance_rows_written
+            nonlocal rows_replicated, checks_flagged, balance_rows_written, queued_jobs_count
             if history_buf:
+                if cafa_scorer is not None and cafa_scorer.has_models:
+                    cafa_scorer.score_batch(conn, history_buf)
                 write_history_batch(conn, history_buf)
                 rows_replicated += len(history_buf)
                 history_buf.clear()
+            if final_status == "done" and cafa_scorer is not None and cafa_scorer.has_models:
+                cafa_scorer.flush_all(conn)
+                queued_jobs_count = len(enqueue_top_grcf_jobs(conn, top_n=GRCF_TOP_N))
             if checks_buf:
                 write_checks_batch(conn, checks_buf)
                 checks_flagged += len(checks_buf)
@@ -312,6 +325,20 @@ def run_sync(
                 balance_rows_written += len(balance_buf)
                 balance_buf.clear()
             upsert_twin_state(conn, state_map.values())
+            scoring_meta: dict[str, Any] = {}
+            if cafa_scorer is not None and cafa_scorer.has_models:
+                ms_per_tick = (
+                    (cafa_scorer.scoring_elapsed_sec * 1000.0) / cafa_scorer.ticks_scored
+                    if cafa_scorer.ticks_scored > 0
+                    else 0.0
+                )
+                scoring_meta = {
+                    "ticks_scored": cafa_scorer.ticks_scored,
+                    "episodes_upserted": cafa_scorer.episodes_upserted,
+                    "scoring_elapsed_sec": round(cafa_scorer.scoring_elapsed_sec, 4),
+                    "scoring_ms_per_tick": round(ms_per_tick, 4),
+                    "grcf_jobs_queued": queued_jobs_count,
+                }
             update_sync_run_progress(
                 conn,
                 run_uuid,
@@ -324,6 +351,7 @@ def run_sync(
                     "check_counts": check_counts,
                     "flag_counts": flag_counts,
                     "operational_events": events_meta,
+                    "intelligence": scoring_meta,
                 },
                 status=final_status,
                 finished_at=finished_at,
