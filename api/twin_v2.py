@@ -21,7 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db import PROJECT_ROOT, SESSION_FACTORY, get_db
 from models.twin_data_connector import INTERVAL_METRIC_COLUMNS
-from registry.resolve import is_in_scope_asset, resolve_asset_code
+from registry.resolve import ASSET_CODE_TO_SOURCE, is_in_scope_asset, resolve_asset_code
+from twin.scenarios.pf_correction import compute_pf_correction
 
 router = APIRouter(prefix="/api/v2/twin", tags=["twin-v2"])
 
@@ -74,6 +75,13 @@ class SyncStartRequest(BaseModel):
     start: datetime | None = None
     end: datetime | None = None
     speed: float = Field(default=0.0, ge=0.0)
+
+
+class PfCorrectionRequest(BaseModel):
+    asset_code: str
+    start: datetime
+    end: datetime
+    target_pf: float = Field(..., gt=0.0, le=1.0)
 
 
 @router.get("/state")
@@ -809,3 +817,46 @@ async def get_cafa_audit_results(
         return [_serialize_row(dict(r)) for r in res.mappings().all()]
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+@router.post("/whatif/pf-correction")
+async def post_whatif_pf_correction(
+    request: PfCorrectionRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Stateless advisory power-factor correction over replicated twin history."""
+    canonical = _resolve_in_scope_or_404(request.asset_code)
+    source_name = ASSET_CODE_TO_SOURCE[canonical]
+    start_utc = _ensure_utc(request.start)
+    end_utc = _ensure_utc(request.end)
+    if start_utc is None or end_utc is None or end_utc < start_utc:
+        raise HTTPException(status_code=422, detail="end must be >= start.")
+
+    query = text(
+        """
+        SELECT t.time, t.real_power_kw, t.power_factor_pct
+        FROM twin_state_history t
+        JOIN measurement_sources ms
+          ON ms.measurement_source_id = t.measurement_source_id
+        WHERE ms.source_name = :sname
+          AND t.time >= CAST(:start_ts AS TIMESTAMPTZ)
+          AND t.time <= CAST(:end_ts AS TIMESTAMPTZ)
+        ORDER BY t.time ASC
+        """
+    )
+    try:
+        res = await db.execute(
+            query,
+            {"sname": source_name, "start_ts": start_utc, "end_ts": end_utc},
+        )
+        rows = [dict(r) for r in res.mappings().all()]
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+    return compute_pf_correction(
+        rows,
+        asset_code=canonical,
+        target_pf=request.target_pf,
+        start=start_utc,
+        end=end_utc,
+    )

@@ -97,6 +97,11 @@
      - `Documents/kct_digital_twin_poc.html` L241–243 cites `ρ = 1.34` and `ρ > 1` applicability. `cafa-kct-powerhouse.ipynb` Cell 01 L284–289 & Cell 02 L310–315 compute `sep = r_a.std() / r_n.std()` (`anomaly σ / normal σ`) with ground-truth `anomaly` labels (`0.95×` on `E_BLOCK`, `7.88×` on `A_BLOCK`), and never define symbol `ρ`, `1.34`, or a threshold gate in code.
 - **Stop Decision:** Per Step 1 STOP CONDITION and Efficiency Rule 11, execution is halted here before Step 2/Step 3/Phase 4 so no ground-truth labels, `ρ` threshold, or `F1 = 0.9524` claims are approximated or guessed.
 
+---
 
+## Gate 4 — Advisory What-If: Power-Factor Correction
 
-
+- **Date:** 2026-12-02
+- **Status:** **PASS**
+- **What was done:** Implemented stateless pure function `twin/scenarios/pf_correction.py::compute_pf_correction`, `POST /api/v2/twin/whatif/pf-correction` in `api/twin_v2.py`, and `tests/test_twin_pf_whatif.py`. Every response is tagged `advisory: true, persisted: false` with excluded `NULL` / non-positive-PF intervals itemized.
+- **Gate 4 checks:** `pytest tests/test_twin_pf_whatif.py -q`: analytic case (`P=100 kW, PF 0.80 -> 0.95` → `S=125 -> 105.263 kVA`, `Q_cap=42.13 kvar`), `target_pf` validation, and real `PH-01-A` interval run (`2025-05-01`) **PASS**.

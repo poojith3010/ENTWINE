@@ -72,4 +72,8 @@
   - **GrCF differences:** `grcf-kct-powerhouse.ipynb` Cell 40 (v5.7) uses 16 lag/calendar features, `EPOCHS_DIFF=40`, `LAMBDA_RECON=0.5`, `LAMBDA_VALID=0.5` (with trained AE + 95th-pctile threshold), `LAMBDA_SPARSE=0.1`, and `GRANGER_LOSS_CLAMP=0.05`; `models/grcf_explainer.py` uses 10 electrical+calendar features, `EPOCHS_DIFF=30`, `LAMBDA_RECON=0.2`, and omits AE validity and L1 sparsity penalties.
 - **Why:** Documents exact provenance per Gate 3b Step 1 without guessing or renaming existing modules.
 
+## D4.1 — `power_factor_pct` unit/sign convention in PF correction (`twin/scenarios/pf_correction.py`)
+- **What:** Verified across all 9 sources in `twin_state_history`: `power_factor_pct` uses percent `[-99.90, +99.9999]`. Positive lagging values `0 < power_factor_pct <= 100` convert to `PF_before = power_factor_pct / 100.0`; negative/zero values (leading/export PF on block panels), `> 100`, `NULL`, or `real_power_kw < 0` are excluded and itemized in `excluded` with exact reasons instead of being filled or rectified.
+- **Why:** Shunt capacitive kVAR compensation (`Q_cap = P * (tan φ₁ − tan φ₂)`) applies strictly to positive lagging loads; never fabricates values.
+
 
