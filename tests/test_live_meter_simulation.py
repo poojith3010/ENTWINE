@@ -5,6 +5,7 @@ import numpy as np
 from validation.live_meter_simulation import (
     ANOMALY_LENGTH,
     LiveValidationResult,
+    build_validation_figure,
     format_validation_report,
     simulate_live_meter,
 )
@@ -39,7 +40,7 @@ def test_report_describes_validation_boundary() -> None:
     telemetry, specification = simulate_live_meter(days=14)
     result = LiveValidationResult(
         telemetry=telemetry,
-        detection=telemetry.iloc[:0],
+        detection=telemetry.iloc[:0].assign(cafa_if_flag=0),
         counterfactual=np.zeros((16, 10)),
         simulation=specification,
         target_detection_positions=(),
@@ -57,3 +58,10 @@ def test_report_describes_validation_boundary() -> None:
         grcf_explanation="GrCF explanation",
     )
     assert "known synthetic event" in format_validation_report(result)
+
+    figure = build_validation_figure(result)
+    simulated_power = next(
+        trace for trace in figure.data if trace.name == "Simulated meter power"
+    )
+    assert len(simulated_power.x) > 0
+    assert len(simulated_power.y) == len(simulated_power.x)

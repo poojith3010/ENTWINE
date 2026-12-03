@@ -10,7 +10,10 @@ tables are intentionally excluded.
 from __future__ import annotations
 
 import logging
+import pickle
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 import numpy as np
@@ -261,10 +264,11 @@ def granger_causal_graph(
 def physics_energy_penalty(
     counterfactual: torch.Tensor,
     anomaly: torch.Tensor,
+    power_idx: int = POWER_IDX,
 ) -> torch.Tensor:
     """Penalize counterfactual windows whose total power changes excessively."""
-    counterfactual_power = counterfactual[:, :, POWER_IDX].sum(1)
-    anomaly_power = anomaly[:, :, POWER_IDX].sum(1).detach()
+    counterfactual_power = counterfactual[:, :, power_idx].sum(1)
+    anomaly_power = anomaly[:, :, power_idx].sum(1).detach()
     deviation = (counterfactual_power - anomaly_power).abs() / (
         anomaly_power.abs() + 1e-8
     )
@@ -312,6 +316,7 @@ def generate_cf(
     use_n3: bool = True,
     n_iter: int = CF_ITER,
     lr: float = CF_LR,
+    power_idx: int = POWER_IDX,
 ) -> tuple[np.ndarray, dict[str, list[float]]]:
     """Generate a GrCF counterfactual with DDPM initialization and Adam.
 
@@ -337,7 +342,7 @@ def generate_cf(
         clipped = counterfactual.clamp(0, 1)
         reconstruction_loss = functional.mse_loss(clipped, anomaly_tensor)
         physics_loss = (
-            physics_energy_penalty(clipped, anomaly_tensor)
+            physics_energy_penalty(clipped, anomaly_tensor, power_idx=power_idx)
             if use_n2
             else torch.tensor(0.0, device=DEVICE)
         )
@@ -365,7 +370,11 @@ def generate_cf(
     return counterfactual.clamp(0, 1).detach().squeeze(0).cpu().numpy(), losses
 
 
-def _prepare_feature_frame(dataframe: pd.DataFrame) -> pd.DataFrame:
+def _prepare_feature_frame(
+    dataframe: pd.DataFrame,
+    feature_columns: Sequence[str] = FEATURE_COLUMNS,
+    fill_missing_columns: bool = True,
+) -> pd.DataFrame:
     """Create the mentor feature columns without using anomaly labels."""
     frame = dataframe.copy()
     if "time" in frame.columns and not isinstance(frame.index, pd.DatetimeIndex):
@@ -394,9 +403,12 @@ def _prepare_feature_frame(dataframe: pd.DataFrame) -> pd.DataFrame:
         frame.get("is_holiday", pd.Series(0.0, index=frame.index)),
         errors="coerce",
     ).fillna(0.0)
-    for column in FEATURE_COLUMNS:
+    for column in feature_columns:
         if column not in frame.columns:
-            frame[column] = 0.0
+            if fill_missing_columns:
+                frame[column] = 0.0
+            else:
+                raise ValueError(f"Required GrCF feature column missing: {column}")
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     return frame
 
@@ -474,6 +486,154 @@ def _fit_denoiser(normal_sequences: np.ndarray) -> LSTMDenoiser:
     return model
 
 
+@dataclass
+class GrcfModel:
+    """Cached GrCF counterfactual explainer artifacts trained on normal windows."""
+
+    denoiser_state_dict: dict[str, torch.Tensor]
+    scaler: MinMaxScaler
+    causal_matrix: np.ndarray
+    causal_columns: list[str]
+    causal_indices: dict[str, int]
+    feature_columns: list[str]
+    seq_len: int = SEQ_LEN
+    train_sequences: int = 0
+    version: str = "grcf-v1"
+
+
+def prepare_observed_window(
+    df_slice: pd.DataFrame,
+    feature_columns: Sequence[str] = FEATURE_COLUMNS,
+    fill_missing_columns: bool = False,
+) -> np.ndarray:
+    """Convert a raw telemetry window into a numeric ``(T, F)`` feature array."""
+    cols = list(feature_columns)
+    frame = _prepare_feature_frame(
+        df_slice,
+        feature_columns=cols,
+        fill_missing_columns=fill_missing_columns,
+    )
+    values = frame.loc[:, cols].to_numpy(dtype=float)
+    return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def fit_grcf(
+    df_normal_train: pd.DataFrame,
+    normal_mask: np.ndarray | None = None,
+    feature_columns: Sequence[str] = FEATURE_COLUMNS,
+    fill_missing_columns: bool = False,
+    version: str = "grcf-v1",
+) -> GrcfModel:
+    """Fit DDPM denoiser, MinMaxScaler, and Granger causal graph on normal train data."""
+    cols = list(feature_columns)
+    if "real_power_kw" not in cols:
+        raise ValueError("feature_columns must include 'real_power_kw'.")
+
+    frame = _prepare_feature_frame(
+        df_normal_train,
+        feature_columns=cols,
+        fill_missing_columns=fill_missing_columns,
+    )
+    if normal_mask is None:
+        resolved_mask = ~frame.loc[:, cols].isna().any(axis=1).to_numpy(dtype=bool)
+    else:
+        if len(normal_mask) != len(frame):
+            raise ValueError("normal_mask must have one value per DataFrame row.")
+        resolved_mask = normal_mask.astype(bool)
+
+    frame_values = frame.loc[:, cols].to_numpy(dtype=float)
+    frame_values = np.nan_to_num(frame_values, nan=0.0, posinf=0.0, neginf=0.0)
+    sequences_raw, sequence_normal_mask = _make_sequences(frame_values, resolved_mask)
+    normal_sequences_raw = sequences_raw[sequence_normal_mask]
+    if len(normal_sequences_raw) == 0:
+        raise ValueError("At least one fully normal sequence is required.")
+
+    # R2 leakage fix: fit only on normal sequences, never on the target window.
+    scaler = MinMaxScaler()
+    scaler.fit(normal_sequences_raw.reshape(-1, len(cols)))
+    scaled_normal = (
+        scaler.transform(normal_sequences_raw.reshape(-1, len(cols)))
+        .reshape(normal_sequences_raw.shape)
+        .astype(np.float32)
+    )
+
+    _seed_torch()
+    # NOTE: The LSTM autoencoder is not used in the production GrCF counterfactual
+    # generation path — only the DDPM denoiser is needed for the warm-start.
+    denoiser = _fit_denoiser(scaled_normal)
+    denoiser_state = {
+        k: v.detach().cpu().clone() for k, v in denoiser.state_dict().items()
+    }
+
+    causal_columns = [c for c in CAUSAL_COLUMNS if c in cols]
+    causal_matrix = granger_causal_graph(frame, causal_columns)
+    causal_indices = {c: cols.index(c) for c in causal_columns}
+
+    return GrcfModel(
+        denoiser_state_dict=denoiser_state,
+        scaler=scaler,
+        causal_matrix=causal_matrix,
+        causal_columns=causal_columns,
+        causal_indices=causal_indices,
+        feature_columns=cols,
+        seq_len=SEQ_LEN,
+        train_sequences=int(len(normal_sequences_raw)),
+        version=version,
+    )
+
+
+def explain_with_model(
+    model: GrcfModel,
+    window: np.ndarray | pd.DataFrame,
+    seed: int | None = SEED,
+) -> np.ndarray:
+    """Generate a counterfactual sequence using a pre-trained ``GrcfModel``."""
+    if isinstance(window, pd.DataFrame):
+        observed = prepare_observed_window(
+            window, feature_columns=model.feature_columns, fill_missing_columns=False
+        )
+    else:
+        observed = np.asarray(window, dtype=float)
+    if observed.shape != (model.seq_len, len(model.feature_columns)):
+        raise ValueError(
+            f"Expected window shape ({model.seq_len}, {len(model.feature_columns)}), "
+            f"got {observed.shape}."
+        )
+
+    if seed is not None:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
+    denoiser = LSTMDenoiser(len(model.feature_columns)).to(DEVICE)
+    denoiser.load_state_dict(model.denoiser_state_dict)
+    denoiser.eval()
+
+    scaled_seq = model.scaler.transform(observed).astype(np.float32)
+    power_idx = model.feature_columns.index("real_power_kw")
+    counterfactual_scaled, _ = generate_cf(
+        scaled_seq,
+        denoiser,
+        model.causal_matrix,
+        model.causal_indices,
+        power_idx=power_idx,
+    )
+    return model.scaler.inverse_transform(counterfactual_scaled)
+
+
+def save_grcf_model(model: GrcfModel, path: Path) -> None:
+    """Persist a ``GrcfModel`` artifact to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        pickle.dump(model, fh)
+
+
+def load_grcf_model(path: Path) -> GrcfModel:
+    """Load a persisted ``GrcfModel`` artifact from disk."""
+    with path.open("rb") as fh:
+        return pickle.load(fh)
+
+
 def explain_anomaly(
     dataframe: pd.DataFrame,
     normal_mask: np.ndarray,
@@ -499,43 +659,19 @@ def explain_anomaly(
     if normal_mask.dtype != bool:
         normal_mask = normal_mask.astype(bool)
 
-    frame = _prepare_feature_frame(dataframe)
-    frame_values = frame.loc[:, list(FEATURE_COLUMNS)].to_numpy(dtype=float)
-    frame_values = np.nan_to_num(frame_values, nan=0.0, posinf=0.0, neginf=0.0)
-    sequences_raw, sequence_normal_mask = _make_sequences(frame_values, normal_mask)
+    model = fit_grcf(
+        dataframe,
+        normal_mask=normal_mask,
+        feature_columns=FEATURE_COLUMNS,
+        fill_missing_columns=True,
+    )
+    frame_values = prepare_observed_window(
+        dataframe, feature_columns=FEATURE_COLUMNS, fill_missing_columns=True
+    )
+    sequences_raw, _ = _make_sequences(frame_values, normal_mask)
     if anomaly_idx < 0 or anomaly_idx >= len(sequences_raw):
         raise ValueError("anomaly_idx must identify an existing sequence.")
-    normal_sequences_raw = sequences_raw[sequence_normal_mask]
-    if len(normal_sequences_raw) == 0:
-        raise ValueError("At least one fully normal sequence is required.")
-
-    # R2 leakage fix: fit only on normal sequences, never on the target window.
-    scaler = MinMaxScaler()
-    scaler.fit(normal_sequences_raw.reshape(-1, sequences_raw.shape[2]))
-    scaled_sequences = scaler.transform(
-        sequences_raw.reshape(-1, sequences_raw.shape[2])
-    ).reshape(sequences_raw.shape).astype(np.float32)
-    scaled_normal = scaled_sequences[sequence_normal_mask]
-
-    _seed_torch()
-    # NOTE: The LSTM autoencoder is not used in the production GrCF counterfactual
-    # generation path — only the DDPM denoiser is needed for the warm-start.
-    # _fit_autoencoder is intentionally skipped here to avoid ~4 minutes of CPU
-    # training for a tensor that is immediately discarded.
-    denoiser = _fit_denoiser(scaled_normal)
-    causal_columns = [column for column in CAUSAL_COLUMNS if column in frame.columns]
-    causal_matrix = granger_causal_graph(frame, causal_columns)
-    causal_indices = {
-        column: list(FEATURE_COLUMNS).index(column)
-        for column in causal_columns
-    }
-    counterfactual_scaled, _ = generate_cf(
-        scaled_sequences[anomaly_idx],
-        denoiser,
-        causal_matrix,
-        causal_indices,
-    )
-    return scaler.inverse_transform(counterfactual_scaled)
+    return explain_with_model(model, sequences_raw[anomaly_idx], seed=None)
 
 
 if __name__ == "__main__":

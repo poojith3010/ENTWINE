@@ -1,4 +1,8 @@
-"""Data ingestion pipeline for A Block historical energy time-series.
+"""DEPRECATED Block-A prototype ingestion pipeline (`state_telemetry` EAV table).
+
+NOTE: Retained only for the legacy Block-A prototype and its tests; superseded
+by ``interval_telemetry`` (Module 2) and ``twin_state_history`` /
+``v_state_telemetry_compat``.
 
 Parses the XLS report, locates the true data headers, creates the
 state_telemetry table if needed, and inserts readings into TimescaleDB
@@ -13,13 +17,17 @@ Usage
 import argparse
 import logging
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+import pytz
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+
+from ingestion.normalize import is_uuid_row, parse_xls_timestamp
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -110,6 +118,38 @@ def get_meter_id(engine: Engine, meter_code: str) -> int:
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
 
+_IST = pytz.timezone("Asia/Kolkata")
+_UTC = pytz.utc
+
+
+def _parse_ist_timestamp_to_utc(value: object) -> pd.Timestamp | object:
+    """Parse an IST wall-clock string or naive datetime into a UTC Timestamp.
+
+    Reuses ``ingestion.normalize.parse_xls_timestamp`` for XLS strings so that
+    ``state_telemetry`` timestamps match ``interval_telemetry`` identically.
+    """
+    if value is None or pd.isna(value):
+        return pd.NaT
+    if isinstance(value, (datetime, pd.Timestamp)):
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None:
+            return ts.tz_localize(_IST).tz_convert(_UTC)
+        return ts.tz_convert(_UTC)
+    raw = str(value).strip()
+    if not raw or is_uuid_row(raw):
+        return pd.NaT
+    dt_utc = parse_xls_timestamp(raw)
+    if dt_utc is not None:
+        return pd.Timestamp(dt_utc)
+    # Fallback for non-AM/PM IST datetime strings (e.g. ISO wall-clock strings)
+    parsed = pd.to_datetime(raw, errors="coerce")
+    if pd.isna(parsed):
+        return pd.NaT
+    if parsed.tzinfo is None:
+        return parsed.tz_localize(_IST).tz_convert(_UTC)
+    return parsed.tz_convert(_UTC)
+
+
 def parse_excel(file_path: Path) -> pd.DataFrame:
     """Parse the A Block XLS report into a melted long-format DataFrame.
 
@@ -151,10 +191,14 @@ def parse_excel(file_path: Path) -> pd.DataFrame:
         clean_cols.append(c)
     df.columns = clean_cols
 
-    # 4. Parse and localize Timestamp column to UTC
+    # 4. Parse IST wall-clock timestamps and convert to UTC (matching normalize.py)
     time_col = next(c for c in df.columns if "timestamp" in c.lower())
     df.rename(columns={time_col: "time"}, inplace=True)
-    df["time"] = pd.to_datetime(df["time"], errors="coerce", utc=True)
+    df["time"] = pd.to_datetime(
+        df["time"].map(_parse_ist_timestamp_to_utc),
+        errors="coerce",
+        utc=True,
+    )
     df.dropna(subset=["time"], inplace=True)
 
     # 5. Melt to long format: (time, parameter_name, reading_value)

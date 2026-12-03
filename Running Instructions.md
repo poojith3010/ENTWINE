@@ -358,3 +358,62 @@ python -m pytest tests/test_block_a_e2e.py -v
 ```
 
 > **Expected:** All tests pass (green).
+
+---
+
+## ENTWINE Powerhouse 1 Digital Twin (Phases 1–5 Operations)
+
+### Step 11: Apply Digital Twin Migrations & Derive Baselines
+
+```powershell
+python -m ingestion.migrate --all
+python -m twin.baseline
+python -m twin.reconcile
+```
+
+### Step 12: Train & Audit Per-Asset Cached Models (CAFA + GrCF)
+
+```powershell
+# Trains 80% split CAFA + GrCF under artifacts/models/<asset_code>/<version>/
+python -m models.train_all
+
+# Generates stratified out-of-sample summaries + internal injected-fault benchmark
+python -m models.cafa_fairness_audit
+```
+
+### Step 13: Replay Telemetry, Verify Parity, & Process Async GrCF Jobs
+
+```powershell
+# Replicates all 9 in-scope sources from interval_telemetry, runs checks/balance/CAFA scoring
+python -m twin.worker replay --speed 0
+
+# Verify R1-R7 replication parity (writes docs/twin/REPLICATION_REPORT.md)
+python -m twin.parity
+
+# Process queued async GrCF + GridReason explanation jobs
+python -m twin.worker jobs --once
+```
+
+### Step 14: Launch Digital Twin Services & Verification
+
+```powershell
+# Terminal 1: FastAPI backend (includes /api/v2/twin/*)
+uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2: Gradio dashboard ("Digital Twin (Powerhouse 1)" & "Legacy A-Block Explorer" tabs)
+python dashboard/app.py
+```
+
+Key v2 endpoints:
+- `GET /api/v2/twin/state`, `GET /api/v2/twin/topology`, `GET /api/v2/twin/history/{asset_code}`
+- `GET /api/v2/twin/forecast/{asset_code}?target_date=YYYY-MM-DD&timezone=Asia%2FKolkata` (experimental, full-history date forecast)
+- `POST /api/v2/twin/sync/start`, `POST /api/v2/twin/sync/stop`, `GET /api/v2/twin/stream`
+- `GET /api/v2/twin/anomalies`, `POST /api/v2/twin/anomalies/{id}/explain`, `GET /api/v2/twin/jobs/{id}`
+- `POST /api/v2/twin/whatif/pf-correction`, `GET /api/v2/twin/models`, `GET /api/v2/twin/audit/cafa`
+
+The experimental real-power forecast is available in the **Powerhouse Digital
+Twin** dashboard tab. Choose a local calendar date up to 365 days after the
+latest twin reading. It uses all available history, reports daily energy and
+horizon-matched backtests when possible, and warns about stale inputs. See
+[docs/twin/FORECASTING.md](docs/twin/FORECASTING.md) for its method and
+limitations.

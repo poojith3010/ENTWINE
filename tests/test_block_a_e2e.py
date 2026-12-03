@@ -51,7 +51,7 @@ def db_engine() -> Engine:
     engine.dispose()
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def api_client():
     """FastAPI TestClient for the ENTWINE REST API."""
     from api.main import app  # noqa: PLC0415
@@ -89,7 +89,7 @@ class TestAssetRegistry:
         assert row[0] == "main"
         assert row[1] == "manual_export"
         assert row[2] == 900       # 15-minute sampling
-        assert row[3] is True      # active
+        assert row[3] is False     # retired in Phase 1.1; superseded by PH-01-A
 
 
 # ── 2. State Telemetry (Ingestion) ────────────────────────────────────────────
@@ -251,14 +251,15 @@ class TestDashboard:
 
     def test_fetch_latest_anomaly_returns_live_data(self, api_client: TestClient) -> None:
         """Dashboard state must contain a live alert with the GridReason explanation."""
-        from dashboard.app import fetch_latest_anomaly, DashboardState  # noqa: PLC0415
+        from dashboard.app import fetch_state, DashboardState  # noqa: PLC0415
 
         with patch("httpx.Client") as mock_client:
             mock_client.return_value.__enter__.return_value = api_client
-            state = fetch_latest_anomaly()
+            state = fetch_state()
 
         assert isinstance(state, DashboardState)
-        assert "Active anomaly" in state.alert or "CAFA" in state.alert
-        assert "PH-A-MAIN" in state.metadata
-        assert "CAFA-GrCF" in state.metadata
-        assert "offline" not in state.status.lower() or "status-ok" in state.status
+        assert state.error is None
+        assert state.event is not None
+        assert state.anomaly_time != "Unknown"
+        assert "CAFA" in state.explanation or "meter_id" in state.explanation
+        assert len(state.tensor) == 16

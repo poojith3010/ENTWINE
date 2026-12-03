@@ -1,19 +1,27 @@
-"""Data access layer for retrieving digital twin state telemetry.
+"""Data access layer for retrieving digital twin telemetry.
 
-Provides the models with a lightweight, decoupled bridge to TimescaleDB,
-returning heavily formatted pandas DataFrames ready for AI inference.
+Provides the models with a decoupled bridge to TimescaleDB, returning wide
+UTC-indexed pandas DataFrames from ``interval_telemetry`` via
+``measurement_sources`` for all nine in-scope Powerhouse 1 sources.
+
+NOTE: The legacy ``state_telemetry`` table (Block A EAV prototype) is deprecated;
+use ``interval_telemetry`` (or ``v_state_telemetry_compat`` for legacy EAV
+consumers) instead.
 """
 
+from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Final, Optional
 
 import pandas as pd
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+
+from registry.resolve import IN_SCOPE_SOURCE_NAMES, resolve_asset_code
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,59 +69,125 @@ def get_database_engine(custom_url: Optional[str] = None) -> Engine:
     )
     return create_engine(url, pool_pre_ping=True)
 
-def get_building_state_df(meter_code: str, engine: Optional[Engine] = None) -> pd.DataFrame:
-    """
-    Retrieve and pivot historical telemetry for a specific meter.
-    
-    Args:
-        meter_code: The exact string identifier of the meter (e.g., 'PH-A-MAIN').
-        engine: Optional injected SQLAlchemy Engine for testing.
-        
-    Returns:
-        A chronologically sorted, UTC timezone-aware pandas DataFrame where 
-        the index is 'time' and the columns are the mapped sensor parameters.
+# All 17 canonical wide telemetry metric columns in interval_telemetry
+INTERVAL_METRIC_COLUMNS: Final[tuple[str, ...]] = (
+    "real_power_kw",
+    "real_power_a_kw",
+    "real_power_b_kw",
+    "real_power_c_kw",
+    "reactive_energy_kvarh",
+    "real_energy_kwh",
+    "apparent_energy_kvah",
+    "apparent_energy_into_load_kvah",
+    "apparent_power_kva",
+    "current_avg_a",
+    "current_a_a",
+    "current_b_a",
+    "current_c_a",
+    "voltage_ll_avg_v",
+    "voltage_ln_avg_v",
+    "frequency_hz",
+    "power_factor_pct",
+)
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def get_asset_telemetry_df(
+    asset_code: str,
+    engine: Optional[Engine] = None,
+    start: Optional[datetime] = None,
+    end: Optional[datetime] = None,
+) -> pd.DataFrame:
+    """Retrieve wide UTC-indexed telemetry from ``interval_telemetry`` for any in-scope asset.
+
+    Resolves legacy aliases (e.g. ``PH-A-MAIN`` -> ``PH-01-A``) via
+    ``registry.resolve.resolve_asset_code``. Out-of-scope or quarantined sources
+    return an empty DataFrame.
     """
     if engine is None:
         engine = get_database_engine()
 
-    query = text("""
-        SELECT st.time, st.parameter_name, st.reading_value
-        FROM state_telemetry st
-        JOIN meters m ON st.meter_id = m.meter_id
-        WHERE m.meter_code = :meter_code
-        ORDER BY st.time ASC
-    """)
+    canonical_code = resolve_asset_code(asset_code)
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
 
-    logger.info("Querying digital twin state for meter: %s", meter_code)
-    try:
-        with engine.connect() as conn:
-            df_long = pd.read_sql_query(query, conn, params={"meter_code": meter_code})
-    except SQLAlchemyError as exc:
-        logger.error("Database connection or execution failed: %s", exc)
-        raise ConnectionError(f"Failed to retrieve data for {meter_code}.") from exc
-
-    if df_long.empty:
-        logger.warning("No telemetry data found for meter code: %s", meter_code)
-        return pd.DataFrame()
-
-    # Pivot the data
-    df_wide = df_long.pivot_table(
-        index='time', 
-        columns='parameter_name', 
-        values='reading_value', 
-        aggfunc='mean'
+    cols_sql = ", ".join(f"it.{col}" for col in INTERVAL_METRIC_COLUMNS)
+    query = text(
+        f"""
+        SELECT it.ts AS time, {cols_sql}
+        FROM interval_telemetry AS it
+        JOIN measurement_sources AS ms
+          ON ms.measurement_source_id = it.measurement_source_id
+        WHERE ms.entwine_asset_code = :asset_code
+          AND ms.resolution_status = 'resolved'
+          AND ms.source_name = ANY(:in_scope_sources)
+          AND (:start_ts IS NULL OR it.ts >= :start_ts)
+          AND (:end_ts IS NULL OR it.ts <= :end_ts)
+        ORDER BY it.ts ASC
+        """
     )
 
-    # Map the columns to standard AI inputs
-    df_wide.rename(columns=COLUMN_MAPPING, inplace=True)
+    logger.info(
+        "Querying unified interval_telemetry for asset: %s (resolved=%s)",
+        asset_code,
+        canonical_code,
+    )
+    try:
+        with engine.connect() as conn:
+            df_wide = pd.read_sql_query(
+                query,
+                conn,
+                params={
+                    "asset_code": canonical_code,
+                    "in_scope_sources": list(IN_SCOPE_SOURCE_NAMES),
+                    "start_ts": start_utc,
+                    "end_ts": end_utc,
+                },
+            )
+    except SQLAlchemyError as exc:
+        logger.error("Database connection or execution failed: %s", exc)
+        raise ConnectionError(f"Failed to retrieve data for {asset_code}.") from exc
 
-    # Ensure UTC timezone awareness
-    if df_wide.index.tz is None:
-        df_wide.index = df_wide.index.tz_localize('UTC')
-    else:
-        df_wide.index = df_wide.index.tz_convert('UTC')
+    if df_wide.empty:
+        logger.warning("No telemetry data found for asset code: %s", asset_code)
+        return pd.DataFrame()
 
+    df_wide["time"] = pd.to_datetime(df_wide["time"], utc=True)
+    df_wide.set_index("time", inplace=True)
+    for col in INTERVAL_METRIC_COLUMNS:
+        if col in df_wide.columns:
+            df_wide[col] = pd.to_numeric(df_wide[col], errors="coerce").astype(float)
     df_wide.sort_index(ascending=True, inplace=True)
-    
-    logger.info("Successfully loaded %d records with %d sensor columns.", len(df_wide), len(df_wide.columns))
+
+    logger.info(
+        "Successfully loaded %d records with %d sensor columns for %s.",
+        len(df_wide),
+        len(df_wide.columns),
+        canonical_code,
+    )
     return df_wide
+
+
+def get_building_state_df(meter_code: str, engine: Optional[Engine] = None) -> pd.DataFrame:
+    """
+    Retrieve historical wide-format telemetry for a specific asset or legacy meter.
+
+    Resolves legacy meter codes (e.g. ``PH-A-MAIN`` -> ``PH-01-A``) and reads
+    directly from ``interval_telemetry`` via ``measurement_sources``.
+
+    Args:
+        meter_code: Asset or legacy meter code (e.g., ``'PH-01-A'`` or ``'PH-A-MAIN'``).
+        engine: Optional injected SQLAlchemy Engine for testing.
+
+    Returns:
+        A chronologically sorted, UTC timezone-aware pandas DataFrame where
+        the index is ``'time'`` and the columns are canonical snake_case metrics.
+    """
+    return get_asset_telemetry_df(meter_code, engine=engine)

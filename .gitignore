@@ -17,3 +17,6 @@ models/grcf-kct-powerhouse.ipynb
 real time energy data/
 *.csv
 *.xlsx
+
+# Trained model artifacts
+artifacts/

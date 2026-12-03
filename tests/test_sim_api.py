@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
-from api.main import app
+from api.main import app, simulated_readings
 
 
 @pytest.fixture(scope="module")
@@ -76,6 +78,46 @@ def test_simulator_readings_endpoint_schema(client: TestClient) -> None:
             assert "meter_code" in first
             assert "real_power_kw" in first
             assert "known_anomaly" in first
+
+
+def test_simulator_readings_query_omits_null_optional_filter() -> None:
+    """Keep asyncpg from receiving an untyped NULL simulation_id parameter."""
+
+    class Result:
+        def mappings(self) -> "Result":
+            return self
+
+        def all(self) -> list:
+            return []
+
+    class RecordingSession:
+        def __init__(self) -> None:
+            self.statement = ""
+            self.params: dict[str, int | str] = {}
+
+        async def execute(self, statement: object, params: dict) -> Result:
+            self.statement = str(statement)
+            self.params = params
+            return Result()
+
+    unfiltered_session = RecordingSession()
+    asyncio.run(
+        simulated_readings(simulation_id=None, limit=60, db=unfiltered_session)
+    )
+    assert "simulation_id IS NULL" not in unfiltered_session.statement
+    assert unfiltered_session.params == {"limit": 60}
+
+    filtered_session = RecordingSession()
+    asyncio.run(
+        simulated_readings(
+            simulation_id="dashboard-demo", limit=60, db=filtered_session
+        )
+    )
+    assert "WHERE st.simulation_id = :simulation_id" in filtered_session.statement
+    assert filtered_session.params == {
+        "limit": 60,
+        "simulation_id": "dashboard-demo",
+    }
 
 
 def test_simulator_pipeline_endpoint_schema(client: TestClient) -> None:

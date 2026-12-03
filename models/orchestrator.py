@@ -20,9 +20,15 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from models.cafa_detector import run_cafa_detection
-from models.grcf_explainer import explain_anomaly
-from models.twin_data_connector import get_building_state_df, get_database_engine
+from models.cafa_detector import run_cafa_detection, score_cafa
+from models.grcf_explainer import explain_anomaly, explain_with_model, prepare_observed_window
+from models.registry import load_active_cafa_models, load_active_grcf_model
+from models.twin_data_connector import (
+    get_asset_telemetry_df,
+    get_building_state_df,
+    get_database_engine,
+)
+from registry.resolve import resolve_asset_code
 
 LOGGER: Final[logging.Logger] = logging.getLogger("models.orchestrator")
 METER_CODE: Final[str] = "PH-A-MAIN"
@@ -64,15 +70,15 @@ def get_meter_id(connection: Connection, meter_code: str) -> int:
 
 
 def ensure_anomaly_events_table(connection: Connection) -> None:
-    """Create the anomaly event table and foreign-key relationship if needed."""
+    """Create the anomaly event table if missing (migrated schema preserved)."""
     connection.execute(
         text(
             """
             CREATE TABLE IF NOT EXISTS anomaly_events (
-                time TIMESTAMPTZ NOT NULL,
-                meter_id BIGINT NOT NULL REFERENCES meters(meter_id),
-                detector_type VARCHAR(64) NOT NULL,
-                counterfactual_data JSONB NOT NULL,
+                time                         TIMESTAMPTZ NOT NULL,
+                meter_id                     BIGINT      REFERENCES meters(meter_id),
+                detector_type                VARCHAR(64) NOT NULL,
+                counterfactual_data          JSONB,
                 natural_language_explanation TEXT
             )
             """
@@ -132,21 +138,64 @@ def run_intelligence(
 ) -> OrchestrationResult:
     """Run CAFA, explain the first anomaly, and save its counterfactual.
 
-    Args:
-        meter_code: Registered meter to process; defaults to ``PH-A-MAIN``.
-        engine: Optional SQLAlchemy engine, primarily for integration tests.
-
-    Returns:
-        A typed summary containing detection and persistence results.
-
-    Raises:
-        ConnectionError: If state telemetry cannot be retrieved.
-        SQLAlchemyError: If database persistence fails.
-        ValueError: If the state data, registry, or anomaly is invalid.
+    Uses cached per-asset models from ``model_registry`` when available so
+    production inference never fits models inline; falls back to legacy
+    on-demand fitting only when no cached model is registered.
     """
     owned_engine = engine is None
     active_engine = engine or get_database_engine()
+    resolved_code = resolve_asset_code(meter_code)
     try:
+        state_df = get_asset_telemetry_df(resolved_code, engine=active_engine)
+        cached_cafa = load_active_cafa_models(active_engine)
+        match = [
+            (ms_id, mid, model)
+            for ms_id, (mid, acode, _, model) in cached_cafa.items()
+            if acode == resolved_code
+        ]
+        if match:
+            ms_id, _, cafa_model = match[0]
+            detection_df = score_cafa(cafa_model, state_df)
+            flags = detection_df["cafa_if_flag"].to_numpy(dtype=int)
+            anomaly_positions = np.flatnonzero(flags == 1)
+            if len(anomaly_positions) == 0:
+                return OrchestrationResult(
+                    records_processed=len(detection_df),
+                    anomalies_detected=0,
+                    anomaly_time=None,
+                    event_saved=False,
+                )
+            anomaly_idx = int(anomaly_positions[0])
+            grcf_entry = load_active_grcf_model(active_engine, ms_id)
+            if grcf_entry is not None and anomaly_idx + 1 >= grcf_entry[2].seq_len:
+                _, _, grcf_model = grcf_entry
+                window_df = detection_df.iloc[
+                    anomaly_idx + 1 - grcf_model.seq_len : anomaly_idx + 1
+                ]
+                counterfactual = explain_with_model(
+                    grcf_model,
+                    prepare_observed_window(
+                        window_df,
+                        feature_columns=grcf_model.feature_columns,
+                        fill_missing_columns=False,
+                    ),
+                )
+            else:
+                counterfactual = explain_anomaly(detection_df, flags == 0, anomaly_idx)
+            anomaly_time = pd.Timestamp(detection_df.index[anomaly_idx]).tz_convert("UTC")
+            newly_saved = save_anomaly_event(
+                active_engine,
+                anomaly_time,
+                resolved_code,
+                counterfactual,
+            )
+            return OrchestrationResult(
+                records_processed=len(detection_df),
+                anomalies_detected=len(anomaly_positions),
+                anomaly_time=anomaly_time,
+                event_saved=newly_saved,
+            )
+
         state_df = get_building_state_df(meter_code, engine=active_engine)
         detection_df, detection_summary = run_cafa_detection(state_df)
         flags = detection_df["cafa_if_flag"].to_numpy(dtype=int)

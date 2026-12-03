@@ -132,7 +132,7 @@ real time energy data/
 ```
 ENTWINE/
 ├── registry/          # Module 1: Asset Registry (schema, seed, mapping, validation)
-├── migrations/        # Versioned SQL migrations (Module 2 state layer DDL)
+├── migrations/        # Versioned state-layer and digital-twin SQL migrations
 ├── ingestion/         # Module 2: Historical State Layer Ingestion Engine
 │   ├── readers/       # Parsers for tabular XLS, daily XLS, alarms/events CSV, and measurement CSV
 │   ├── config.py      # Database settings and paths
@@ -145,12 +145,15 @@ ENTWINE/
 │   ├── register_assets.py # Mapping-driven static asset registration
 │   ├── run.py         # Unified CLI entry point
 │   └── writer.py      # Transactional batch writer
+├── api/               # FastAPI v1 endpoints and Powerhouse Digital Twin v2 API
+├── twin/              # Powerhouse twin state, replay, checks, balance, jobs, and full-history forecasting
+├── docs/twin/         # Digital-twin operations and replication documentation
 ├── tests/             # Comprehensive unit and integration test suite
 ├── logs/              # Source profiles, validation logs, and reconciliation reports
-├── models/            # Module 3: GridReason / GrCF / CAFA (future)
-├── forecasting/       # 3-Month Load Forecasting Layer (future)
-├── interrogation/     # Agentic & RAG Natural Language Interrogation (future)
-├── dashboard/         # Real-time Web Twin Visualization (future)
+├── models/            # CAFA, GrCF, GridReason, training, and audit modules
+├── forecasting/       # Future multi-month forecasting extensions
+├── interrogation/     # Local Ollama chat and project-document retrieval
+├── dashboard/         # Gradio operator dashboard, Plotly charts, chat, and twin view
 ├── Documents/         # Mentor reference specifications (read-only)
 ├── docker-compose.yml # TimescaleDB & PostgreSQL container configuration
 └── requirements.txt   # Pinned project dependencies
@@ -231,3 +234,43 @@ The existing CAFA/GrCF validation command remains a separate batch experiment:
 it uses the mentor-compatible 15-minute row cadence and unchanged model lag and
 rolling semantics. This distinction prevents an accelerated one-minute demo
 from being presented as a fresh reproduction of the historical model metrics.
+
+---
+
+## 11. Product Dashboard and Local AI Assistant
+
+The Gradio dashboard is organized into three workspaces:
+
+- **Overview:** meter KPIs, simulator controls and live readings, historical
+  telemetry graphs, and the latest anomaly.
+- **Analysis & validation:** detection methodology, GrCF counterfactuals,
+  isolated live-meter validation, and the full analysis pipeline.
+- **ENTWINE Assistant:** a local Ollama chat interface grounded in project
+  documentation and a fresh snapshot of simulator and anomaly API data.
+
+The assistant uses retrieval-augmented generation rather than fine-tuning. The
+dashboard retrieves relevant local documentation for each question and attaches
+current meter context before calling Ollama's local `/api/chat` endpoint. This
+keeps changing telemetry current without repeatedly training the language
+model. Chat responses are informational only; they do not control equipment or
+replace model outputs or operator review.
+
+Install Ollama, then pull the default small model:
+
+```powershell
+ollama pull qwen2.5:3b
+```
+
+Ollama should be running locally at `http://127.0.0.1:11434`. Configure the
+dashboard before launching it if you want to use another compatible local model
+or Ollama host:
+
+```powershell
+$env:OLLAMA_MODEL = "qwen2.5:3b"
+$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+python dashboard/app.py
+```
+
+The **Check local model** button reports whether the Ollama service and selected
+model are available. If Ollama is not installed or running, the dashboard
+continues to work and the assistant displays an actionable setup message.

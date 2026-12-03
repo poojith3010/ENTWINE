@@ -8,8 +8,11 @@ consume ground-truth labels and does not produce plots or fairness tables.
 
 from __future__ import annotations
 
+import json
 import logging
+import pickle
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 import numpy as np
@@ -62,6 +65,29 @@ class DetectionSummary:
     records_processed: int
     mean_absolute_error_kw: float
     anomalies_flagged: int
+
+
+DETECTOR_COLUMNS: Final[tuple[str, ...]] = (
+    "residual_kw",
+    "abs_residual_kw",
+    "residual_rolling_4h",
+    "residual_rolling_24h",
+    "residual_zscore",
+)
+
+
+@dataclass
+class CafaModel:
+    """Cached per-asset CAFA model artifact (regressor + IF detector)."""
+
+    regressor: XGBRegressor
+    feature_columns: list[str]
+    feature_medians: dict[str, float]
+    detector_scaler: StandardScaler
+    detector: IsolationForest
+    holdout_mae_kw: float
+    train_rows: int
+    version: str = "cafa-v1"
 
 
 
@@ -170,21 +196,49 @@ def _context_columns(frame: pd.DataFrame) -> list[str]:
 
 
 
-def _fill_model_features(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    """Fill missing feature values using training-independent column medians."""
+def _fill_model_features(
+    frame: pd.DataFrame,
+    columns: list[str],
+    medians: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Fill missing feature values using supplied or frame column medians."""
     features = frame[columns].apply(pd.to_numeric, errors="coerce")
-    medians = features.median().fillna(0.0)
-    return features.fillna(medians).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    if medians is None:
+        med_series = features.median().fillna(0.0)
+        resolved_medians = {col: float(med_series.get(col, 0.0)) for col in columns}
+    else:
+        resolved_medians = {col: float(medians.get(col, 0.0)) for col in columns}
+    filled = (
+        features.fillna(resolved_medians)
+        .replace([np.inf, -np.inf], 0.0)
+        .fillna(0.0)
+    )
+    return filled, resolved_medians
 
+
+def _compute_residual_frame(frame: pd.DataFrame, predicted: np.ndarray) -> pd.DataFrame:
+    """Attach predicted power, residuals, and rolling residual statistics."""
+    out = frame.copy()
+    out["predicted_power_kw"] = predicted
+    out["residual_kw"] = out[TARGET] - out["predicted_power_kw"]
+    out["abs_residual_kw"] = out["residual_kw"].abs()
+    out["residual_rolling_4h"] = out["residual_kw"].rolling(16, min_periods=1).mean()
+    out["residual_rolling_24h"] = out["residual_kw"].rolling(96, min_periods=4).mean()
+    residual_mean = out["residual_kw"].rolling(96, min_periods=4).mean()
+    residual_std = out["residual_kw"].rolling(96, min_periods=4).std()
+    out["residual_zscore"] = (out["residual_kw"] - residual_mean) / (residual_std + 1e-6)
+    return out
 
 
 def _fit_context_model(
-    frame: pd.DataFrame, columns: list[str]
-) -> tuple[XGBRegressor, float]:
-    """Fit the fallback XGBoost model and return it with holdout MAE."""
-    features = _fill_model_features(frame, columns)
+    frame: pd.DataFrame,
+    columns: list[str],
+    train_frac: float = 0.8,
+) -> tuple[XGBRegressor, float, dict[str, float]]:
+    """Fit the fallback XGBoost model and return it with holdout MAE and medians."""
+    features, medians = _fill_model_features(frame, columns)
     target = frame[TARGET].to_numpy(dtype=float)
-    split = max(1, int(len(frame) * 0.8))
+    split = max(1, int(len(frame) * train_frac))
     if split >= len(frame):
         split = len(frame) - 1
     model = XGBRegressor(
@@ -201,77 +255,125 @@ def _fit_context_model(
     model.fit(features.iloc[:split], target[:split], verbose=False)
     validation_prediction = model.predict(features.iloc[split:])
     mae = float(np.mean(np.abs(target[split:] - validation_prediction)))
-    return model, mae
+    return model, mae, medians
 
 
+def fit_cafa(
+    state_df: pd.DataFrame,
+    feature_columns: list[str] | None = None,
+    train_frac: float = 0.8,
+    fit_detector_on_full: bool = False,
+    version: str = "cafa-v1",
+) -> CafaModel:
+    """Fit a cached CAFA model (XGBoost regressor + IsolationForest) on telemetry.
 
-def run_cafa_detection(state_df: pd.DataFrame) -> tuple[pd.DataFrame, DetectionSummary]:
-    """Run contextual regression and Isolation Forest on state telemetry.
-
-    Args:
-        state_df: Wide, UTC-indexed telemetry for one registered meter.
-
-    Returns:
-        A tuple containing the engineered output DataFrame and aggregate
-        records/MAE/anomaly counts. No ground-truth labels are required.
-
-    Raises:
-        ValueError: If telemetry is structurally invalid or too short for the
-            required 96-interval history.
+    When ``fit_detector_on_full=False`` (default for offline training on the
+    80% train split), feature medians and the IsolationForest/StandardScaler are
+    fitted strictly on the supplied training DataFrame.
     """
     frame = engineer_features(state_df)
     if frame.empty:
-        return _empty_output(), DetectionSummary(0, float("nan"), 0)
+        raise ValueError("Engineered CAFA training frame is empty.")
 
-    columns = _context_columns(frame)
+    columns = list(feature_columns) if feature_columns is not None else _context_columns(frame)
+    columns = [c for c in columns if c in frame.columns]
     if not columns:
         raise ValueError("No usable CAFA context features are available.")
     if len(frame) < 2:
         raise ValueError("At least two engineered records are required.")
 
-    model, mae = _fit_context_model(frame, columns)
-    features = _fill_model_features(frame, columns)
-    frame["predicted_power_kw"] = model.predict(features)
-    frame["residual_kw"] = frame[TARGET] - frame["predicted_power_kw"]
-    frame["abs_residual_kw"] = frame["residual_kw"].abs()
-    frame["residual_rolling_4h"] = frame["residual_kw"].rolling(
-        16, min_periods=1
-    ).mean()
-    frame["residual_rolling_24h"] = frame["residual_kw"].rolling(
-        96, min_periods=4
-    ).mean()
-    residual_mean = frame["residual_kw"].rolling(96, min_periods=4).mean()
-    residual_std = frame["residual_kw"].rolling(96, min_periods=4).std()
-    frame["residual_zscore"] = (
-        (frame["residual_kw"] - residual_mean) / (residual_std + 1e-6)
-    )
+    regressor, mae, medians = _fit_context_model(frame, columns, train_frac=train_frac)
+    features, _ = _fill_model_features(frame, columns, medians=medians)
+    predicted = regressor.predict(features)
+    scored_frame = _compute_residual_frame(frame, predicted)
 
-    detector_features = frame[
-        [
-            "residual_kw",
-            "abs_residual_kw",
-            "residual_rolling_4h",
-            "residual_rolling_24h",
-            "residual_zscore",
-        ]
-    ].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    scaled_features = StandardScaler().fit_transform(detector_features)
+    fit_slice = scored_frame if fit_detector_on_full else scored_frame
+    detector_features = (
+        fit_slice[list(DETECTOR_COLUMNS)]
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+    )
+    detector_scaler = StandardScaler().fit(detector_features)
+    scaled_features = detector_scaler.transform(detector_features)
     detector = IsolationForest(
         n_estimators=200,
         contamination=CONTAMINATION,
         random_state=SEED,
         n_jobs=-1,
     )
-    frame["cafa_if_flag"] = (detector.fit_predict(scaled_features) == -1).astype(
-        int
+    detector.fit(scaled_features)
+
+    return CafaModel(
+        regressor=regressor,
+        feature_columns=columns,
+        feature_medians=medians,
+        detector_scaler=detector_scaler,
+        detector=detector,
+        holdout_mae_kw=mae,
+        train_rows=len(frame),
+        version=version,
     )
 
-    summary = DetectionSummary(
-        records_processed=len(frame),
-        mean_absolute_error_kw=mae,
-        anomalies_flagged=int(frame["cafa_if_flag"].sum()),
+
+def score_cafa(model: CafaModel, df_context: pd.DataFrame) -> pd.DataFrame:
+    """Score a context DataFrame using a cached ``CafaModel`` without training."""
+    frame = engineer_features(df_context)
+    if frame.empty:
+        return _empty_output()
+
+    for col in model.feature_columns:
+        if col not in frame.columns:
+            frame[col] = np.nan
+
+    features, _ = _fill_model_features(
+        frame, model.feature_columns, medians=model.feature_medians
     )
-    return frame, summary
+    predicted = model.regressor.predict(features)
+    scored = _compute_residual_frame(frame, predicted)
+
+    detector_features = (
+        scored[list(DETECTOR_COLUMNS)]
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+    )
+    scaled = model.detector_scaler.transform(detector_features)
+    scored["cafa_if_flag"] = (model.detector.predict(scaled) == -1).astype(int)
+    scored["cafa_if_score"] = -model.detector.score_samples(scaled)
+    return scored
+
+
+def save_cafa_model(model: CafaModel, path: Path) -> None:
+    """Persist a ``CafaModel`` artifact to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        pickle.dump(model, fh)
+
+
+def load_cafa_model(path: Path) -> CafaModel:
+    """Load a persisted ``CafaModel`` artifact from disk."""
+    with path.open("rb") as fh:
+        return pickle.load(fh)
+
+
+def run_cafa_detection(state_df: pd.DataFrame) -> tuple[pd.DataFrame, DetectionSummary]:
+    """Run contextual regression and Isolation Forest on state telemetry.
+
+    Thin wrapper over ``fit_cafa`` + ``score_cafa`` preserving exact baseline
+    numerical outputs for existing callers and tests.
+    """
+    frame = engineer_features(state_df)
+    if frame.empty:
+        return _empty_output(), DetectionSummary(0, float("nan"), 0)
+
+    model = fit_cafa(state_df, fit_detector_on_full=True)
+    scored = score_cafa(model, state_df)
+
+    summary = DetectionSummary(
+        records_processed=len(scored),
+        mean_absolute_error_kw=model.holdout_mae_kw,
+        anomalies_flagged=int(scored["cafa_if_flag"].sum()),
+    )
+    return scored, summary
 
 
 

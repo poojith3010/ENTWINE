@@ -10,23 +10,20 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Final
-from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Path, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.db import DATABASE_URL, ENGINE, PROJECT_ROOT, SESSION_FACTORY, get_db
+from api.twin_v2 import router as twin_v2_router
+from registry.resolve import resolve_asset_code
 from validation.live_meter_service import (
     LiveMeterSimulator,
     SimulatedReading,
@@ -37,35 +34,8 @@ from validation.sim_pipeline import (
     run_full_sim_pipeline,
 )
 
-PROJECT_ROOT: Final[str] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
-
-def _database_url() -> str:
-    """Build an asyncpg SQLAlchemy URL from validated environment settings."""
-    required = ("DB_USER", "DB_PASSWORD", "DB_NAME")
-    missing = [name for name in required if not os.getenv(name)]
-    if missing:
-        raise RuntimeError(f"Missing database environment variables: {missing}")
-
-    user = quote_plus(os.environ["DB_USER"])
-    password = quote_plus(os.environ["DB_PASSWORD"])
-    host = os.getenv("DB_HOST", "localhost")
-    port = os.getenv("DB_PORT", "5432")
-    database = quote_plus(os.environ["DB_NAME"])
-    return f"postgresql+asyncpg://{user}:{password}@{host}:{port}/{database}"
-
-
-DATABASE_URL: Final[str] = _database_url()
-ENGINE: Final[AsyncEngine] = create_async_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    pool_recycle=1800,
-)
-SESSION_FACTORY: Final[async_sessionmaker[AsyncSession]] = async_sessionmaker(
-    ENGINE,
-    expire_on_commit=False,
-)
 SIMULATED_STORE: Final[SimulatedReadingStore] = SimulatedReadingStore()
 LIVE_SIMULATOR: LiveMeterSimulator | None = None
 
@@ -186,12 +156,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Yield one SQLAlchemy async session and close it after the request."""
-    async with SESSION_FACTORY() as session:
-        yield session
+app.include_router(twin_v2_router)
 
 
 @app.get(
@@ -351,18 +316,20 @@ async def simulated_readings(
     """Return persisted synthetic readings, newest first."""
     if limit < 1 or limit > 1000:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 1000.")
-    query = text("""
+    query_sql = """
         SELECT st.time, m.meter_code, st.simulation_id,
                st.real_power_kw, st.current_avg_a, st.power_factor_pct,
                st.known_anomaly, st.simulation_status
         FROM simulated_telemetry st
         JOIN meters m ON m.meter_id = st.meter_id
-        WHERE (:simulation_id IS NULL OR st.simulation_id = :simulation_id)
-        ORDER BY st.time DESC
-        LIMIT :limit
-    """)
+    """
+    params: dict[str, int | str] = {"limit": limit}
+    if simulation_id is not None:
+        query_sql += "\nWHERE st.simulation_id = :simulation_id"
+        params["simulation_id"] = simulation_id
+    query_sql += "\nORDER BY st.time DESC\nLIMIT :limit"
     try:
-        result = await db.execute(query, {"simulation_id": simulation_id, "limit": limit})
+        result = await db.execute(text(query_sql), params)
         rows = result.mappings().all()
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Simulator database is unavailable.") from exc
@@ -391,6 +358,31 @@ class MonthlyTelemetryPoint(BaseModel):
     average_power_factor_pct: float | None = None
 
 
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    """Normalize an optional datetime to UTC-aware."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+async def _latest_meter_time(db: AsyncSession, meter_code: str) -> datetime | None:
+    """Return MAX(time) for a meter in state_telemetry, or None if absent."""
+    res = await db.execute(
+        text(
+            """
+            SELECT MAX(st.time)
+            FROM state_telemetry AS st
+            JOIN meters AS m ON m.meter_id = st.meter_id
+            WHERE m.meter_code = :meter_code
+            """
+        ),
+        {"meter_code": meter_code},
+    )
+    return res.scalar_one_or_none()
+
+
 @app.get(
     "/api/v1/telemetry/{meter_code}/window",
     response_model=list[TelemetryWindowPoint],
@@ -398,42 +390,67 @@ class MonthlyTelemetryPoint(BaseModel):
 )
 async def get_telemetry_window(
     meter_code: str = Path(..., min_length=1, max_length=64),
-    hours: int = 48,
+    hours: int = Query(default=48, ge=1, le=8760),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> list[TelemetryWindowPoint]:
     """Return pivoted telemetry for the key dashboard parameters.
 
-    Fetches up to `hours` hours of data for the main charted parameters,
-    pivoted into wide format (one row per timestamp). Used exclusively by
-    the dashboard chart — not intended as a general-purpose endpoint.
+    When ``start`` and ``end`` are omitted, anchors the window to the asset's
+    latest reading (``MAX(time)``) rather than wall-clock ``NOW()``.
     """
-    query = text(
-        """
-        SELECT
-            st.time,
-            MAX(CASE WHEN st.parameter_name = 'Real Power (kW)'       THEN st.reading_value END) AS real_power_kw,
-            MAX(CASE WHEN st.parameter_name = 'Power Factor (%)'       THEN st.reading_value END) AS power_factor_pct,
-            MAX(CASE WHEN st.parameter_name = 'Current Avg (A)'        THEN st.reading_value END) AS current_avg_a,
-            MAX(CASE WHEN st.parameter_name = 'Voltage L-N Avg (V)'    THEN st.reading_value END) AS voltage_ln_avg_v,
-            MAX(CASE WHEN st.parameter_name = 'Frequency (Hz)'         THEN st.reading_value END) AS frequency_hz,
-            MAX(CASE WHEN st.parameter_name = 'Apparent Power (kVA)'   THEN st.reading_value END) AS apparent_power_kva
-        FROM state_telemetry AS st
-        JOIN meters AS m ON m.meter_id = st.meter_id
-        WHERE m.meter_code = :meter_code
-          AND st.time >= NOW() - MAKE_INTERVAL(hours => :hours)
-          AND st.parameter_name IN (
-              'Real Power (kW)', 'Power Factor (%)',
-              'Current Avg (A)', 'Voltage L-N Avg (V)',
-              'Frequency (Hz)', 'Apparent Power (kVA)'
-          )
-        GROUP BY st.time
-        ORDER BY st.time ASC
-        LIMIT 500
-        """
-    )
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    if start_utc is not None and end_utc is not None and start_utc > end_utc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start must be <= end.",
+        )
+
     try:
-        result = await db.execute(query, {"meter_code": meter_code, "hours": hours})
+        if end_utc is None:
+            latest = await _latest_meter_time(db, meter_code)
+            if latest is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No windowed telemetry found for meter '{meter_code}'.",
+                )
+            end_utc = latest
+        if start_utc is None:
+            start_utc = end_utc - timedelta(hours=hours)
+
+        query = text(
+            """
+            SELECT
+                st.time,
+                MAX(CASE WHEN st.parameter_name = 'Real Power (kW)'       THEN st.reading_value END) AS real_power_kw,
+                MAX(CASE WHEN st.parameter_name = 'Power Factor (%)'       THEN st.reading_value END) AS power_factor_pct,
+                MAX(CASE WHEN st.parameter_name = 'Current Avg (A)'        THEN st.reading_value END) AS current_avg_a,
+                MAX(CASE WHEN st.parameter_name = 'Voltage L-N Avg (V)'    THEN st.reading_value END) AS voltage_ln_avg_v,
+                MAX(CASE WHEN st.parameter_name = 'Frequency (Hz)'         THEN st.reading_value END) AS frequency_hz,
+                MAX(CASE WHEN st.parameter_name = 'Apparent Power (kVA)'   THEN st.reading_value END) AS apparent_power_kva
+            FROM state_telemetry AS st
+            JOIN meters AS m ON m.meter_id = st.meter_id
+            WHERE m.meter_code = :meter_code
+              AND st.time BETWEEN :start_time AND :end_time
+              AND st.parameter_name IN (
+                  'Real Power (kW)', 'Power Factor (%)',
+                  'Current Avg (A)', 'Voltage L-N Avg (V)',
+                  'Frequency (Hz)', 'Apparent Power (kVA)'
+              )
+            GROUP BY st.time
+            ORDER BY st.time ASC
+            LIMIT 500
+            """
+        )
+        result = await db.execute(
+            query,
+            {"meter_code": meter_code, "start_time": start_utc, "end_time": end_utc},
+        )
         rows = result.mappings().all()
+    except HTTPException:
+        raise
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -455,34 +472,85 @@ async def get_telemetry_window(
 async def get_monthly_telemetry(
     meter_code: str = Path(..., min_length=1, max_length=64),
     months: int = 24,
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> list[MonthlyTelemetryPoint]:
-    """Return monthly averages computed from live state telemetry."""
+    """Return monthly averages anchored to the asset's latest reading by default."""
     if months < 1 or months > 120:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="months must be between 1 and 120.",
         )
-    query = text(
-        """
-        SELECT
-            date_trunc('month', st.time AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month,
-            AVG(CASE WHEN st.parameter_name = 'Real Power (kW)' THEN st.reading_value END)
-                AS average_real_power_kw,
-            AVG(CASE WHEN st.parameter_name = 'Power Factor (%)' THEN st.reading_value END)
-                AS average_power_factor_pct
-        FROM state_telemetry AS st
-        JOIN meters AS m ON m.meter_id = st.meter_id
-        WHERE m.meter_code = :meter_code
-          AND st.time >= NOW() - MAKE_INTERVAL(months => :months)
-          AND st.parameter_name IN ('Real Power (kW)', 'Power Factor (%)')
-        GROUP BY date_trunc('month', st.time AT TIME ZONE 'UTC')
-        ORDER BY month ASC
-        """
-    )
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    if start_utc is not None and end_utc is not None and start_utc > end_utc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start must be <= end.",
+        )
+
     try:
-        result = await db.execute(query, {"meter_code": meter_code, "months": months})
+        if end_utc is None:
+            latest = await _latest_meter_time(db, meter_code)
+            if latest is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No monthly telemetry found for meter '{meter_code}'.",
+                )
+            end_utc = latest
+
+        if start_utc is not None:
+            query = text(
+                """
+                SELECT
+                    date_trunc('month', st.time AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month,
+                    AVG(CASE WHEN st.parameter_name = 'Real Power (kW)' THEN st.reading_value END)
+                        AS average_real_power_kw,
+                    AVG(CASE WHEN st.parameter_name = 'Power Factor (%)' THEN st.reading_value END)
+                        AS average_power_factor_pct
+                FROM state_telemetry AS st
+                JOIN meters AS m ON m.meter_id = st.meter_id
+                WHERE m.meter_code = :meter_code
+                  AND st.time BETWEEN :start_time AND :end_time
+                  AND st.parameter_name IN ('Real Power (kW)', 'Power Factor (%)')
+                GROUP BY date_trunc('month', st.time AT TIME ZONE 'UTC')
+                ORDER BY month ASC
+                """
+            )
+            params: dict[str, object] = {
+                "meter_code": meter_code,
+                "start_time": start_utc,
+                "end_time": end_utc,
+            }
+        else:
+            query = text(
+                """
+                SELECT
+                    date_trunc('month', st.time AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS month,
+                    AVG(CASE WHEN st.parameter_name = 'Real Power (kW)' THEN st.reading_value END)
+                        AS average_real_power_kw,
+                    AVG(CASE WHEN st.parameter_name = 'Power Factor (%)' THEN st.reading_value END)
+                        AS average_power_factor_pct
+                FROM state_telemetry AS st
+                JOIN meters AS m ON m.meter_id = st.meter_id
+                WHERE m.meter_code = :meter_code
+                  AND st.time >= CAST(:end_time AS TIMESTAMPTZ) - MAKE_INTERVAL(months => :months)
+                  AND st.time <= CAST(:end_time AS TIMESTAMPTZ)
+                  AND st.parameter_name IN ('Real Power (kW)', 'Power Factor (%)')
+                GROUP BY date_trunc('month', st.time AT TIME ZONE 'UTC')
+                ORDER BY month ASC
+                """
+            )
+            params = {
+                "meter_code": meter_code,
+                "months": months,
+                "end_time": end_utc,
+            }
+        result = await db.execute(query, params)
         rows = result.mappings().all()
+    except HTTPException:
+        raise
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -505,35 +573,46 @@ async def get_anomaly_window(
     meter_code: str = Path(..., min_length=1, max_length=64),
     hours_before: int = 24,
     hours_after: int = 24,
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> list[TelemetryWindowPoint]:
-    """Return pivoted telemetry centred around the latest anomaly event.
+    """Return pivoted telemetry centred around the latest anomaly event (or explicit start/end)."""
+    start_utc = _ensure_utc(start)
+    end_utc = _ensure_utc(end)
+    if start_utc is not None and end_utc is not None and start_utc > end_utc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start must be <= end.",
+        )
 
-    Fetches `hours_before` hours before and `hours_after` hours after the
-    most recent anomaly timestamp. Used by the dashboard anomaly chart.
-    """
-    anomaly_query = text(
-        """
-        SELECT ae.time
-        FROM anomaly_events ae
-        JOIN meters m ON ae.meter_id = m.meter_id
-        WHERE m.meter_code = :meter_code
-        ORDER BY ae.time DESC
-        LIMIT 1
-        """
-    )
-    try:
-        anomaly_result = await db.execute(anomaly_query, {"meter_code": meter_code})
-        anomaly_row = anomaly_result.fetchone()
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            detail="Database unavailable.") from exc
+    if start_utc is None or end_utc is None:
+        anomaly_query = text(
+            """
+            SELECT ae.time
+            FROM anomaly_events ae
+            JOIN meters m ON ae.meter_id = m.meter_id
+            WHERE m.meter_code = :meter_code
+            ORDER BY ae.time DESC
+            LIMIT 1
+            """
+        )
+        try:
+            anomaly_result = await db.execute(anomaly_query, {"meter_code": meter_code})
+            anomaly_row = anomaly_result.fetchone()
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="Database unavailable.") from exc
 
-    if not anomaly_row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No anomaly found for meter '{meter_code}'.")
+        if not anomaly_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"No anomaly found for meter '{meter_code}'.")
 
-    anomaly_time = anomaly_row[0]
+        anomaly_time = anomaly_row[0]
+        if start_utc is None:
+            start_utc = anomaly_time - timedelta(hours=hours_before)
+        if end_utc is None:
+            end_utc = anomaly_time + timedelta(hours=hours_after)
 
     window_query = text(
         """
@@ -559,15 +638,12 @@ async def get_anomaly_window(
         LIMIT 500
         """
     )
-    from datetime import timedelta
-    start_time = anomaly_time - timedelta(hours=hours_before)
-    end_time = anomaly_time + timedelta(hours=hours_after)
 
     try:
         result = await db.execute(window_query, {
             "meter_code": meter_code,
-            "start_time": start_time,
-            "end_time": end_time,
+            "start_time": start_utc,
+            "end_time": end_utc,
         })
         rows = result.mappings().all()
     except SQLAlchemyError as exc:

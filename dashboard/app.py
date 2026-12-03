@@ -14,18 +14,42 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final, TypedDict
+from uuid import uuid4
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+# Ensure local API and Ollama requests are not routed through system proxies.
+for _proxy_var in ("NO_PROXY", "no_proxy"):
+    _proxy_hosts = [
+        host.strip()
+        for host in os.environ.get(_proxy_var, "").split(",")
+        if host.strip()
+    ]
+    for _local_host in ("127.0.0.1", "localhost"):
+        if _local_host not in _proxy_hosts:
+            _proxy_hosts.append(_local_host)
+    os.environ[_proxy_var] = ",".join(_proxy_hosts)
 
 import gradio as gr
 import httpx
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from dashboard.twin_view import (
+    build_twin_tab_contents,
+    refresh_twin_history_panel,
+    refresh_twin_overview,
+)
+from interrogation.ollama_chat import (
+    OLLAMA_MODEL,
+    OllamaChatError,
+    answer_question,
+    check_ollama_status,
+)
 from validation.sim_pipeline import run_full_sim_pipeline
 from validation.live_meter_simulation import (
     build_validation_figure,
@@ -39,6 +63,7 @@ from validation.live_meter_simulation import (
 
 API_BASE: Final[str] = "http://127.0.0.1:8000"
 METER: Final[str] = "PH-A-MAIN"
+TWIN_ANALYSIS_ASSET: Final[str] = "PH-01-A"
 REQUEST_TIMEOUT: Final[float] = 10.0
 
 # Counterfactual tensor column names (from models/grcf_explainer.py FEATURE_COLUMNS)
@@ -82,6 +107,9 @@ BG: Final[str] = "#f5f7fb"
 
 class AnomalyPayload(TypedDict, total=False):
     time: str
+    peak_time: str | None
+    anomaly_id: int
+    asset_code: str
     detector_type: str
     counterfactual_data: list[list[float]]
     natural_language_explanation: str | None
@@ -165,21 +193,112 @@ def fetch_state() -> DashboardState:
         return DashboardState(error=f"Backend request failed: {type(exc).__name__}: {exc}")
 
 
+def fetch_twin_analysis_state() -> DashboardState:
+    """Fetch anomaly-window, monthly, and counterfactual data from the twin v2 API."""
+    try:
+        with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
+            anomalies_response = client.get(
+                f"{API_BASE}/api/v2/twin/anomalies",
+                params={"asset_code": TWIN_ANALYSIS_ASSET, "limit": 1},
+            )
+            anomalies_response.raise_for_status()
+            anomalies = anomalies_response.json()
+            if not isinstance(anomalies, list):
+                raise ValueError("Twin anomaly response must be a list.")
+
+            event: AnomalyPayload | None = None
+            if anomalies:
+                anomaly_id = anomalies[0].get("anomaly_id")
+                if anomaly_id is None:
+                    raise ValueError("Twin anomaly is missing anomaly_id.")
+                detail_response = client.get(
+                    f"{API_BASE}/api/v2/twin/anomalies/{int(anomaly_id)}"
+                )
+                detail_response.raise_for_status()
+                detail = detail_response.json()
+                if not isinstance(detail, dict):
+                    raise ValueError("Twin anomaly detail must be an object.")
+                event = detail
+                anchor_raw = event.get("peak_time") or event.get("time")
+            else:
+                twin_state_response = client.get(
+                    f"{API_BASE}/api/v2/twin/state/{TWIN_ANALYSIS_ASSET}"
+                )
+                twin_state_response.raise_for_status()
+                twin_state = twin_state_response.json()
+                if not isinstance(twin_state, dict):
+                    raise ValueError("Twin state response must be an object.")
+                anchor_raw = twin_state.get("as_of_time")
+
+            if not isinstance(anchor_raw, str):
+                raise ValueError("Twin anomaly/state is missing its timestamp.")
+            anchor = datetime.fromisoformat(anchor_raw.replace("Z", "+00:00"))
+            if anchor.tzinfo is None:
+                anchor = anchor.replace(tzinfo=timezone.utc)
+            else:
+                anchor = anchor.astimezone(timezone.utc)
+
+            history_response = client.get(
+                f"{API_BASE}/api/v2/twin/history/{TWIN_ANALYSIS_ASSET}",
+                params={
+                    "start": (anchor - timedelta(hours=24)).isoformat(),
+                    "end": (anchor + timedelta(hours=24)).isoformat(),
+                    "limit": 500,
+                },
+            )
+            history_response.raise_for_status()
+            history = history_response.json()
+            monthly_response = client.get(
+                f"{API_BASE}/api/v2/twin/monthly/{TWIN_ANALYSIS_ASSET}",
+                params={"months": 24},
+            )
+            monthly_response.raise_for_status()
+            monthly = monthly_response.json()
+
+        if not isinstance(history, dict) or not isinstance(history.get("items"), list):
+            raise ValueError("Twin history response must contain an items list.")
+        if not isinstance(monthly, list):
+            raise ValueError("Twin monthly response must be a list.")
+        return DashboardState(
+            event=event,
+            window=history["items"],
+            monthly=monthly,
+        )
+    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        return DashboardState(
+            error=f"Twin analysis request failed: {type(exc).__name__}: {exc}"
+        )
+
+
+def fetch_simulator_status() -> dict:
+    """Fetch the simulator status, including its latest in-memory reading."""
+    with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
+        response = client.get(f"{API_BASE}/api/v1/simulator/status")
+        response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("Simulator status response must be an object.")
+    return data
+
+
+def format_simulator_status(data: dict) -> str:
+    """Format simulator lifecycle counters for the dashboard."""
+    latest = data.get("latest_reading")
+    if not isinstance(latest, dict):
+        latest = {}
+    return (
+        f"**Simulator:** `{data.get('status', 'unknown')}`  |  "
+        f"**Meter:** `{data.get('meter_code', 'PH-A-MAIN')}`  |  "
+        f"**Generated:** `{data.get('generated', 0)}`  |  "
+        f"**Injected abnormal:** `{data.get('injected_anomalies', 0)}`  |  "
+        f"**Latest:** `{latest.get('time', 'none')}`"
+    )
+
+
 def simulator_status_text() -> str:
     """Fetch and format simulator lifecycle counters for the dashboard."""
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
-            response = client.get(f"{API_BASE}/api/v1/simulator/status")
-            response.raise_for_status()
-        data = response.json()
-        latest = data.get("latest_reading") or {}
-        return (
-            f"**Simulator:** `{data.get('status', 'unknown')}`  |  "
-            f"**Meter:** `{data.get('meter_code', 'PH-A-MAIN')}`  |  "
-            f"**Generated:** `{data.get('generated', 0)}`  |  "
-            f"**Injected abnormal:** `{data.get('injected_anomalies', 0)}`  |  "
-            f"**Latest:** `{latest.get('time', 'none')}`"
-        )
+        return format_simulator_status(fetch_simulator_status())
     except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
         return f"**Simulator unavailable:** `{type(exc).__name__}`"
 
@@ -191,7 +310,7 @@ def start_simulator_dashboard() -> str:
             response = client.post(
                 f"{API_BASE}/api/v1/simulator/start",
                 json={
-                    "simulation_id": "dashboard-demo",
+                    "simulation_id": f"dashboard-demo-{uuid4().hex}",
                     "duration_minutes": 15,
                     "interval_seconds": 1.0,
                     "abnormal_start_minute": 5,
@@ -303,7 +422,7 @@ def build_power_chart(state: DashboardState) -> go.Figure:
     # ── Historical line ────────────────────────────────────────────────────────
     fig.add_trace(go.Scatter(
         x=times, y=powers, mode="lines",
-        name="Observed Real Power",
+        name="Observed power",
         line=dict(color=NAVY, width=2),
         fill="tozeroy",
         fillcolor="rgba(30,39,97,0.06)",
@@ -322,7 +441,7 @@ def build_power_chart(state: DashboardState) -> go.Figure:
                 x=[state.anomaly_time],
                 y=[cf_power],
                 mode="markers",
-                name=f"GrCF Counterfactual ({cf_power:.2f} kW expected)",
+                name=f"GrCF expected ({cf_power:.1f} kW)",
                 marker=dict(color=GREEN, size=14, symbol="diamond",
                             line=dict(color="white", width=2)),
                 hovertemplate=(
@@ -368,7 +487,7 @@ def build_power_chart(state: DashboardState) -> go.Figure:
                 x=[state.anomaly_time],
                 y=[anomaly_power],
                 mode="markers",
-                name=f"Anomaly point ({anomaly_power:.2f} kW observed)",
+                name=f"Anomaly observed ({anomaly_power:.1f} kW)",
                 marker=dict(color=RED, size=16, symbol="circle",
                             line=dict(color="white", width=2)),
                 hovertemplate=(
@@ -379,10 +498,33 @@ def build_power_chart(state: DashboardState) -> go.Figure:
             ))
 
     fig.update_layout(
-        title=dict(text="Hourly Real Power (kW) — 48-Hour Window Around Anomaly", font=dict(size=15)),
-        xaxis=dict(title="Time (UTC)", showgrid=True, gridcolor="#e8ecf5"),
-        yaxis=dict(title="Real Power (kW)", showgrid=True, gridcolor="#e8ecf5", rangemode="tozero"),
-        **CHART_LAYOUT,
+        **{
+            **CHART_LAYOUT,
+            "title": dict(
+            text="Twin Real Power (kW) — 48h Anomaly Window",
+            font=dict(size=15),
+            x=0.5,
+            y=0.99,
+            xanchor="center",
+            yanchor="top",
+            ),
+            "xaxis": dict(title="Time (UTC)", showgrid=True, gridcolor="#e8ecf5"),
+            "yaxis": dict(
+                title="Real Power (kW)",
+                showgrid=True,
+                gridcolor="#e8ecf5",
+                rangemode="tozero",
+            ),
+            "margin": {**CHART_LAYOUT["margin"], "t": 110},
+            "legend": {
+                **CHART_LAYOUT["legend"],
+                "orientation": "h",
+                "x": 0.5,
+                "xanchor": "center",
+                "y": 1.04,
+                "yanchor": "bottom",
+            },
+        }
     )
     return fig
 
@@ -392,7 +534,7 @@ def build_monthly_power_chart(state: DashboardState) -> go.Figure:
     fig = go.Figure()
     if not state.monthly:
         fig.update_layout(
-            title="Monthly Real Power (kW) — No telemetry data",
+            title="Monthly Twin Real Power (kW) — No telemetry data",
             annotations=[dict(text="No monthly telemetry data available", x=0.5, y=0.5,
                               xref="paper", yref="paper", showarrow=False,
                               font=dict(size=16, color=SLATE))],
@@ -426,7 +568,7 @@ def build_monthly_power_chart(state: DashboardState) -> go.Figure:
         hovertemplate="<b>%{x}</b><br>Power factor: %{y:.2f}%<extra></extra>",
     ))
     fig.update_layout(
-        title=dict(text="Monthly Live Energy Profile", font=dict(size=15)),
+        title=dict(text="Monthly Twin Telemetry Profile", font=dict(size=15)),
         xaxis=dict(title="Month (UTC)", showgrid=False),
         yaxis=dict(title="Average Real Power (kW)", showgrid=True, gridcolor="#e8ecf5"),
         yaxis2=dict(title="Average Power Factor (%)", overlaying="y", side="right", range=[0, 105]),
@@ -447,7 +589,7 @@ def build_pf_chart(state: DashboardState) -> go.Figure:
 
     fig.add_trace(go.Scatter(
         x=times, y=pf_vals, mode="lines",
-        name="Power Factor (%)",
+        name="Twin Power Factor (%)",
         line=dict(color=TEAL, width=2),
         hovertemplate="<b>%{x}</b><br>Power Factor: %{y:.1f}%<extra></extra>",
     ))
@@ -473,7 +615,7 @@ def build_pf_chart(state: DashboardState) -> go.Figure:
                       annotation_font_color=RED)
 
     fig.update_layout(
-        title=dict(text="Hourly Power Factor (%) — 48-Hour Window Around Anomaly", font=dict(size=15)),
+        title=dict(text="Twin Power Factor (%) — 48-Hour Window Around Anomaly", font=dict(size=15)),
         xaxis=dict(title="Time (UTC)", showgrid=True, gridcolor="#e8ecf5"),
         yaxis=dict(title="Power Factor (%)", showgrid=True, gridcolor="#e8ecf5"),
         **CHART_LAYOUT,
@@ -486,7 +628,7 @@ def build_comparison_chart(state: DashboardState) -> go.Figure:
     fig = go.Figure()
 
     if not state.tensor or not state.window:
-        fig.update_layout(title="Observed vs Counterfactual — No data", **CHART_LAYOUT)
+        fig.update_layout(title="Twin Observed vs Counterfactual — No data", **CHART_LAYOUT)
         return fig
 
     tensor = state.tensor
@@ -535,7 +677,7 @@ def build_comparison_chart(state: DashboardState) -> go.Figure:
 
     fig.update_layout(
         barmode="group",
-        title=dict(text="Observed vs GrCF Counterfactual — Anomaly Snapshot", font=dict(size=15)),
+        title=dict(text="Twin Observed vs GrCF Counterfactual — Anomaly Snapshot", font=dict(size=15)),
         xaxis=dict(title="Parameter"),
         yaxis=dict(title="Value"),
         **CHART_LAYOUT,
@@ -757,31 +899,30 @@ def build_tensor_viewer(state: DashboardState) -> list:
 # ── CSS ────────────────────────────────────────────────────────────────────────
 
 CSS: Final[str] = """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
 :root {
-    --navy:#1e2761; --deep:#141b4d; --slate:#5b6584; --bg:#f5f7fb;
-    --panel:#fff; --border:#dce3f0; --amber:#f4a300; --green:#1f9d6b;
-    --teal:#0e8e8e; --red:#d64545; --alt:#eef2fa;
+    --navy:#172554; --deep:#101b3d; --slate:#64748b; --bg:#f3f6fb;
+    --panel:#fff; --border:#e2e8f0; --amber:#f59e0b; --green:#059669;
+    --teal:#0f8790; --red:#dc4c4c; --alt:#f1f5f9;
 }
 * { box-sizing:border-box; }
-body, .gradio-container { font-family:'Inter',sans-serif !important; background:var(--bg) !important; }
-.gradio-container { max-width:1340px !important; padding:0 20px 60px !important; margin:0 auto !important; }
+body, .gradio-container { font-family:Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif !important; background:var(--bg) !important; }
+.gradio-container { max-width:1500px !important; padding:20px 28px 64px !important; margin:0 auto !important; }
 
 /* Hero */
-.hero { background:var(--deep); margin:0 -20px 28px; padding:22px 32px 20px;
-    border-bottom:3px solid var(--amber); }
+.hero { background:linear-gradient(115deg,#101b3d 0%,#1e3a65 65%,#0f8790 140%);
+    margin:0 0 22px; padding:28px 34px; border:1px solid rgba(255,255,255,.1);
+    border-bottom:3px solid var(--amber); border-radius:18px; box-shadow:0 16px 38px rgba(16,27,61,.16); }
 .hero-inner { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
 .hero-badge { color:var(--amber) !important; border:1px solid rgba(244,163,0,.4);
-    background:rgba(244,163,0,.1); padding:4px 10px; border-radius:3px;
+    background:rgba(244,163,0,.1); padding:5px 11px; border-radius:999px;
     font-family:monospace; font-size:10px; font-weight:700; letter-spacing:1px; }
-.hero h1 { color:#fff !important; margin:8px 0 4px; font-size:26px; font-weight:800; }
-.hero p { color:#b9c2e0 !important; margin:0; font-size:12px; }
+.hero h1 { color:#fff !important; margin:12px 0 6px; font-size:clamp(25px,3vw,36px); font-weight:800; letter-spacing:-.7px; }
+.hero p { color:#c7d2e8 !important; margin:0; font-size:13px; }
 
 /* KPI strip */
-.kpi-strip { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
-.kpi-card { background:var(--panel); border:1px solid var(--border); border-radius:10px;
-    padding:12px 16px; min-width:140px; flex:1; }
+.kpi-strip { display:flex; gap:14px; flex-wrap:wrap; margin-bottom:18px; }
+.kpi-card { background:var(--panel); border:1px solid var(--border); border-radius:14px;
+    padding:16px 18px; min-width:145px; flex:1; box-shadow:0 4px 14px rgba(15,23,42,.035); }
 .kpi-value { font-size:20px; font-weight:800; color:var(--navy) !important; font-family:monospace; }
 .kpi-label { font-size:10px; color:var(--slate) !important; margin-top:4px; }
 .kpi-live .kpi-value { color:var(--green) !important; }
@@ -790,17 +931,17 @@ body, .gradio-container { font-family:'Inter',sans-serif !important; background:
 
 /* Section cards */
 .section-card { background:var(--panel); border:1px solid var(--border);
-    border-radius:12px; padding:24px 28px; margin-bottom:20px;
-    box-shadow:0 2px 10px rgba(20,27,77,.05); }
+    border-radius:14px; padding:22px 24px; margin-bottom:16px;
+    box-shadow:0 4px 18px rgba(15,23,42,.045); }
 .section-card h2 { color:var(--navy) !important; font-size:20px; font-weight:700;
-    margin:8px 0 16px; font-family:Georgia,serif; }
+    margin:8px 0 10px; }
 .section-card h3 { color:var(--navy) !important; font-size:15px; font-weight:600; margin:18px 0 8px; }
 .alert-card { border-top:4px solid var(--red) !important; }
 .offline-card { border-top:4px solid var(--slate) !important; }
 
 /* Badges */
 .section-badge { display:inline-block; font-size:10px; font-weight:700; letter-spacing:1.2px;
-    padding:4px 10px; border-radius:3px; margin-bottom:4px; }
+    padding:5px 10px; border-radius:999px; margin-bottom:4px; }
 .badge-red { background:rgba(214,69,69,.12); color:var(--red) !important; }
 .badge-blue { background:rgba(30,39,97,.1); color:var(--navy) !important; }
 .badge-green { background:rgba(31,157,107,.12); color:var(--green) !important; }
@@ -892,9 +1033,50 @@ body, .gradio-container { font-family:'Inter',sans-serif !important; background:
     font-weight:700 !important; border:none !important; border-radius:8px !important;
     padding:10px 24px !important; font-size:14px !important; }
 .refresh-btn:hover { background:var(--teal) !important; }
+.primary-action { background:var(--teal) !important; }
+.secondary-action { background:#fff !important; color:var(--navy) !important;
+    border:1px solid var(--border) !important; font-weight:650 !important; border-radius:9px !important; }
+.section-heading { margin:18px 0 10px; color:var(--navy) !important; }
+.dashboard-tabs [role="tab"] {
+    background:#172554 !important;
+    color:#f8fafc !important;
+    border:1px solid #334155 !important;
+    border-bottom:0 !important;
+    border-radius:9px 9px 0 0 !important;
+    font-weight:700 !important;
+    opacity:1 !important;
+}
+.dashboard-tabs [role="tab"]:hover {
+    background:#1e3a65 !important;
+    color:#fff !important;
+}
+.dashboard-tabs [role="tab"][aria-selected="true"] {
+    background:#0f172a !important;
+    color:#fff !important;
+    border-color:#0f8790 !important;
+    box-shadow:inset 0 -3px 0 #f59e0b !important;
+}
+.dashboard-tabs [role="tab"]:focus-visible {
+    outline:3px solid #f59e0b !important;
+    outline-offset:2px !important;
+}
+.chat-panel { background:#fff; border:1px solid var(--border); border-radius:14px;
+    padding:18px; box-shadow:0 4px 18px rgba(15,23,42,.045); }
+.chat-panel .message { border-radius:12px !important; }
+.status-pill { display:inline-block; background:rgba(5,150,105,.12); color:#047857 !important;
+    padding:6px 11px; border-radius:999px; font-size:11px; font-weight:700; }
+.gradio-container .tabs { gap:8px; }
+.gradio-container .tab-nav button { border-radius:9px 9px 0 0 !important; font-weight:700 !important; }
+.gradio-container .plot-container { background:#fff; border:1px solid var(--border); border-radius:14px; padding:8px; }
+.gradio-container .block, .gradio-container .form { border-color:transparent !important; }
 footer { display:none !important; }
 .gradio-container label, .label-wrap span { color:var(--slate) !important; }
-.gradio-container .block, .gradio-container .form { border-color:transparent !important; }
+@media (max-width:760px) {
+    .gradio-container { padding:12px 12px 44px !important; }
+    .hero { padding:22px 20px; border-radius:13px; }
+    .section-card { padding:17px 18px; }
+    .kpi-card { min-width:calc(50% - 8px); }
+}
 """
 
 # ── Main refresh function ─────────────────────────────────────────────────────
@@ -918,6 +1100,40 @@ def refresh_all() -> tuple[str, str, str, go.Figure, go.Figure, go.Figure, go.Fi
 def refresh_dashboard() -> tuple[str, str, str, go.Figure, go.Figure, go.Figure, go.Figure, str, list[list[float]]]:
     """Compatibility alias for callers that refresh the dashboard directly."""
     return refresh_all()
+
+
+def refresh_legacy_panels() -> tuple[str, str, str, str, list[list[float]]]:
+    """Refresh the explicitly labelled legacy PH-A-MAIN diagnostics."""
+    state = fetch_state()
+    return (
+        build_kpi_strip(state),
+        build_alert_panel(state),
+        build_methodology_panel(),
+        build_comparison_table(state),
+        build_tensor_viewer(state),
+    )
+
+
+def refresh_twin_analysis_graphs() -> tuple[str, go.Figure, go.Figure, go.Figure, go.Figure]:
+    """Refresh the four historical/model charts from digital-twin API data."""
+    state = fetch_twin_analysis_state()
+    if state.error:
+        status = f"**Twin graph data unavailable:** `{state.error}`"
+    else:
+        anomaly_id = state.event.get("anomaly_id") if state.event else None
+        anomaly_text = f"anomaly `{anomaly_id}`" if anomaly_id is not None else "no anomaly in window"
+        status = (
+            f"**Source:** twin history for `{TWIN_ANALYSIS_ASSET}` | "
+            f"**Window rows:** `{len(state.window)}` | **Monthly buckets:** `{len(state.monthly)}` | "
+            f"**Context:** {anomaly_text}"
+        )
+    return (
+        status,
+        build_power_chart(state),
+        build_pf_chart(state),
+        build_comparison_chart(state),
+        build_monthly_power_chart(state),
+    )
 
 
 def run_simulation_for_dashboard() -> tuple[str, go.Figure, list[list[str | float]]]:
@@ -948,13 +1164,18 @@ def fetch_sim_pipeline_result() -> dict:
         return {"pipeline_status": "error", "error": str(exc)}
 
 
-def fetch_latest_simulated_readings(limit: int = 30) -> list[dict]:
+def fetch_latest_simulated_readings(
+    limit: int = 30, simulation_id: str | None = None
+) -> list[dict]:
     """Return the latest simulated readings from the API."""
+    params: dict[str, int | str] = {"limit": limit}
+    if simulation_id is not None:
+        params["simulation_id"] = simulation_id
     try:
         with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
             response = client.get(
                 f"{API_BASE}/api/v1/simulator/readings",
-                params={"limit": limit},
+                params=params,
             )
             response.raise_for_status()
             return response.json()
@@ -962,12 +1183,108 @@ def fetch_latest_simulated_readings(limit: int = 30) -> list[dict]:
         return []
 
 
+def build_chat_live_context() -> str:
+    """Collect a compact snapshot of current simulator and anomaly data."""
+    context: dict[str, object] = {}
+    try:
+        status = fetch_simulator_status()
+        context["simulator"] = {
+            key: status.get(key)
+            for key in (
+                "status",
+                "meter_code",
+                "simulation_id",
+                "generated",
+                "persisted",
+                "failed",
+                "injected_anomalies",
+            )
+        }
+        context["latest_simulated_reading"] = status.get("latest_reading")
+        simulation_id = status.get("simulation_id")
+        if isinstance(simulation_id, str) and simulation_id:
+            context["recent_simulated_readings"] = fetch_latest_simulated_readings(
+                limit=10,
+                simulation_id=simulation_id,
+            )
+    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        context["simulator_error"] = f"{type(exc).__name__}: {exc}"
+
+    state = fetch_state()
+    if state.event:
+        context["latest_anomaly"] = {
+            "time": state.event.get("time"),
+            "detector_type": state.event.get("detector_type"),
+            "explanation": state.explanation,
+        }
+    if state.window:
+        context["telemetry_near_anomaly"] = state.window[-5:]
+    if state.error:
+        context["historical_data_status"] = state.error
+    return json.dumps(context, ensure_ascii=True, default=str)
+
+
+def respond_to_dashboard_chat(
+    message: str, history: list[dict[str, str]] | None
+) -> tuple[str, list[dict[str, str]]]:
+    """Append a locally generated, context-grounded answer to chat history."""
+    conversation = list(history or [])
+    if not message.strip():
+        return "", conversation
+
+    try:
+        response = answer_question(
+            question=message,
+            history=list(conversation),
+            live_context=build_chat_live_context(),
+        )
+    except (OllamaChatError, ValueError) as exc:
+        response = f"**Assistant unavailable:** {exc}"
+
+    conversation.extend(
+        [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": response},
+        ]
+    )
+    return "", conversation
+
+
+def dashboard_ollama_status() -> str:
+    """Convert Ollama readiness checks into an operator-visible status."""
+    try:
+        return check_ollama_status()
+    except OllamaChatError as exc:
+        return f"**Not ready:** {exc}"
+
+
 # ── Live telemetry panel ───────────────────────────────────────────────────────
 
 def build_live_telemetry_panel() -> tuple[str, "go.Figure"]:
     """Build the live telemetry status text and energy-trend chart."""
-    status_text = simulator_status_text()
-    readings = fetch_latest_simulated_readings(limit=60)
+    try:
+        status_data = fetch_simulator_status()
+        status_text = format_simulator_status(status_data)
+    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        status_data = {}
+        status_text = f"**Simulator unavailable:** `{type(exc).__name__}`"
+
+    simulation_id = status_data.get("simulation_id")
+    if not isinstance(simulation_id, str) or not simulation_id:
+        simulation_id = None
+    readings = fetch_latest_simulated_readings(
+        limit=60, simulation_id=simulation_id
+    )
+    using_latest_reading = False
+    latest_reading = status_data.get("latest_reading")
+    if (
+        not readings
+        and isinstance(latest_reading, dict)
+        and latest_reading.get("time")
+    ):
+        readings = [latest_reading]
+        using_latest_reading = True
+
     fig = go.Figure()
     if not readings:
         fig.update_layout(
@@ -979,6 +1296,8 @@ def build_live_telemetry_panel() -> tuple[str, "go.Figure"]:
         )
         return status_text, fig
 
+    # The API returns newest-first; plot chronologically so the line advances in time.
+    readings = list(reversed(readings))
     times = [r.get("time") for r in readings if r.get("time")]
     powers = [r.get("real_power_kw") for r in readings]
     pfs = [r.get("power_factor_pct") for r in readings]
@@ -992,10 +1311,12 @@ def build_live_telemetry_panel() -> tuple[str, "go.Figure"]:
         hovertemplate="<b>%{x}</b><br>Power: %{y:.2f} kW<extra></extra>",
     ))
     fig.add_trace(go.Scatter(
-        x=times, y=pfs, mode="lines",
+        x=times, y=pfs,
         name="Power Factor (%)",
         yaxis="y2",
         line=dict(color=TEAL, width=1.5, dash="dot"),
+        marker=dict(size=5),
+        mode="lines+markers",
         hovertemplate="<b>%{x}</b><br>PF: %{y:.1f}%<extra></extra>",
     ))
     # Mark known-anomaly intervals
@@ -1004,13 +1325,24 @@ def build_live_telemetry_panel() -> tuple[str, "go.Figure"]:
             fig.add_vline(x=t, line_color=RED, line_width=1, opacity=0.3)
 
     fig.update_layout(
-        title="Live Simulated Meter — One-Minute Readings (Ground-Truth Anomaly in Red)",
+        title=(
+            "Latest In-Memory Simulated Reading (persisted history unavailable)"
+            if using_latest_reading
+            else "Live Simulated Meter — One-Minute Readings (Ground-Truth Anomaly in Red)"
+        ),
         xaxis=dict(title="Time (UTC)", showgrid=True, gridcolor="#e8ecf5"),
         yaxis=dict(title="Real Power (kW)", showgrid=True),
         yaxis2=dict(title="Power Factor (%)", overlaying="y", side="right", range=[0, 110]),
         **CHART_LAYOUT,
     )
     return status_text, fig
+
+
+def refresh_integrated_live_panels() -> tuple[str, "go.Figure", str, "go.Figure"]:
+    """Refresh simulator and digital-twin charts as separate, labelled streams."""
+    simulator_status, simulator_fig = build_live_telemetry_panel()
+    twin_status, twin_fig = refresh_twin_history_panel()
+    return simulator_status, simulator_fig, twin_status, twin_fig
 
 
 # ── Model predictions panel ────────────────────────────────────────────────────
@@ -1185,200 +1517,304 @@ def refresh_pipeline_panels() -> tuple[str, str, str]:
     )
 
 def build_dashboard() -> gr.Blocks:
-    """Construct the full judge-ready ENTWINE dashboard."""
-
-    # Pre-fetch initial state so the dashboard loads populated
+    """Construct the product-style ENTWINE operator dashboard."""
     state = fetch_state()
     init_kpis = build_kpi_strip(state)
     init_alert = build_alert_panel(state)
     init_method = build_methodology_panel()
-    init_power = build_power_chart(state)
-    init_pf = build_pf_chart(state)
-    init_comp = build_comparison_chart(state)
-    init_monthly = build_monthly_power_chart(state)
     init_table = build_comparison_table(state)
     init_tensor = build_tensor_viewer(state)
 
-    with gr.Blocks(title="ENTWINE Digital Twin: Powerhouse A Block") as dashboard:
-
-        # ── Hero ──────────────────────────────────────────────────────────────
+    with gr.Blocks(title="ENTWINE Digital Twin: Powerhouse 1") as dashboard:
         gr.HTML("""
         <section class="hero">
             <div class="hero-inner">
                 <div>
-                    <div class="hero-badge">KCT POWERHOUSE &middot; BLOCK A &middot; LIVE RESEARCH OUTPUT</div>
-                    <h1>ENTWINE Digital Twin: Powerhouse A Block</h1>
-                    <p>Operator console &middot; CAFA anomaly detection &middot; GrCF counterfactual explanation &middot; GridReason alerts &middot; PH-A-MAIN</p>
+                    <div class="hero-badge">ENERGY DIGITAL TWIN &middot; KCT POWERHOUSE 1</div>
+                    <h1>Powerhouse 1 Operations</h1>
+                    <p>Telemetry, anomaly intelligence, counterfactual analysis, and a local AI assistant.</p>
                 </div>
                 <div style="text-align:right">
-                    <div style="color:#b9c2e0;font-size:11px;">Powerhouse 1 &middot; Kumaraguru College of Technology</div>
-                    <div style="color:var(--amber);font-size:12px;font-weight:700;">Module 3 &middot; Intelligence Dashboard</div>
+                    <div class="status-pill">SOURCE MODE &middot; REPLAY</div>
+                    <div style="color:#c7d2e8;font-size:12px;margin-top:10px;">Live operations workspace</div>
                 </div>
             </div>
         </section>""")
 
-        # ── KPI Strip ─────────────────────────────────────────────────────────
-        kpis = gr.HTML(value=init_kpis)
-
-        # ── Refresh button ────────────────────────────────────────────────────
         with gr.Row():
-            refresh_btn = gr.Button("Refresh Data", elem_classes=["refresh-btn"])
-            gr.Markdown(
-                "_Dashboard auto-loads from FastAPI backend. "
-                "Click Refresh to re-poll for the latest anomaly event._",
-                elem_classes=["muted"],
+            refresh_btn = gr.Button(
+                "Refresh dashboard",
+                elem_classes=["refresh-btn", "primary-action"],
             )
+            backend_status = gr.Markdown("Checking backend…", elem_classes=["muted"])
 
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">SIMULATED LIVE METER</div>
-            <h2>One-Minute Demonstration Stream</h2>
-            <p class="muted">Synthetic readings are stored separately from real historical telemetry. The injected ground-truth event is shown separately from any future model prediction.</p>
-        </div>""")
-        with gr.Row():
-            start_simulator_btn = gr.Button("Start Simulator", elem_classes=["refresh-btn"])
-            stop_simulator_btn = gr.Button("Stop Simulator", elem_classes=["refresh-btn"])
-        simulator_status = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
+        with gr.Tabs(elem_classes=["dashboard-tabs"]):
+            with gr.Tab("Overview"):
+                gr.HTML("""
+                <div class="section-card">
+                    <div class="section-badge badge-blue">LIVE SIMULATOR + DIGITAL TWIN</div>
+                    <h2>Integrated monitoring</h2>
+                    <p class="muted">Both streams refresh together but remain separately labelled: the simulator is synthetic PH-A-MAIN data; the twin chart is replayed PH-01-MAIN-VCB history. Simulator readings are not written into twin state.</p>
+                </div>""")
+                with gr.Row():
+                    start_simulator_btn = gr.Button(
+                        "Start simulator",
+                        elem_classes=["refresh-btn", "primary-action"],
+                    )
+                    stop_simulator_btn = gr.Button(
+                        "Stop simulator",
+                        elem_classes=["secondary-action"],
+                    )
+                    refresh_streams_btn = gr.Button("Refresh both streams")
+                with gr.Row():
+                    simulator_status = gr.Markdown(
+                        "Loading simulator readings…",
+                        elem_classes=["simulation-report"],
+                    )
+                    twin_history_status = gr.Markdown(
+                        "Loading twin replay readings…",
+                        elem_classes=["simulation-report"],
+                    )
+                with gr.Row():
+                    live_telem_chart = gr.Plot(label="Simulator — synthetic PH-A-MAIN readings")
+                    twin_history_chart = gr.Plot(label="Digital twin — PH-01-MAIN-VCB replay")
+                gr.Markdown(
+                    "These are independent sources with different timestamps and asset scope. "
+                    "Use the twin replay controls in the Powerhouse Digital Twin tab to advance twin state.",
+                    elem_classes=["muted"],
+                )
+                live_refresh_timer = gr.Timer(value=2.5, active=True)
 
-        # ── Section 1: What Was Detected ─────────────────────────────────────
-        alert_html = gr.HTML(value=init_alert)
+                gr.Markdown("### Powerhouse 1 digital-twin snapshot", elem_classes=["section-heading"])
+                twin_status = gr.Markdown("Loading digital-twin state…", elem_classes=["simulation-report"])
+                overview_sld = gr.Plot(label="Powerhouse 1 single-line diagram")
+                overview_state = gr.Dataframe(label="Digital-twin state by asset")
+                with gr.Accordion("Energy balance and CAFA audit", open=False):
+                    with gr.Row():
+                        overview_balance = gr.Plot(label="Digital-twin energy balance")
+                        overview_audit = gr.Dataframe(label="CAFA audit results")
 
-        # ── Section 2: How Was It Detected (Methodology) ─────────────────────
-        method_html = gr.HTML(value=init_method)
+            with gr.Tab("Analysis & validation"):
+                with gr.Accordion("Twin PH-01-A history and model comparison", open=True):
+                    gr.Markdown(
+                        "These four graphs use replayed PH-01-A history and the twin's CAFA/GrCF anomaly record. "
+                        "The monthly window is anchored to the latest twin-history timestamp.",
+                        elem_classes=["muted"],
+                    )
+                    twin_graph_status = gr.Markdown("Loading twin history…", elem_classes=["simulation-report"])
+                    with gr.Row():
+                        power_chart = gr.Plot(label="Twin PH-01-A real power")
+                        pf_chart = gr.Plot(label="Twin PH-01-A power factor")
+                    with gr.Row():
+                        comp_chart = gr.Plot(label="Twin observed vs counterfactual")
+                        monthly_chart = gr.Plot(label="Twin monthly energy trend")
 
-        # ── Section 3: Charts ─────────────────────────────────────────────────
-        gr.HTML("""
-        <div class="section-card" style="padding-bottom:8px">
-            <div class="section-badge badge-blue">INTERACTIVE CHARTS</div>
-            <h2>Show Me the Data</h2>
-            <p class="muted">
-                The charts below show the latest telemetry window returned by the API.
-                The <span style="color:#d64545;font-weight:700;">red dashed line</span> marks when the anomaly was detected.
-                The <span style="color:#d64545;font-weight:700;">red dot</span> shows the actual observed value.
-                The <span style="color:#1f9d6b;font-weight:700;">green diamond</span> and <span style="color:#1f9d6b;font-weight:700;">dashed line</span>
-                show the GrCF counterfactual (what <em>normal operation</em> would have looked like).
-            </p>
-        </div>""")
+                with gr.Accordion("Legacy PH-A-MAIN diagnostics", open=False):
+                    gr.Markdown(
+                        "The KPI, methodology, and explanation content below uses the legacy PH-A-MAIN API. "
+                        "It is separate from the twin-backed graphs above.",
+                        elem_classes=["muted"],
+                    )
+                    kpis = gr.HTML(value=init_kpis)
+                    method_html = gr.HTML(value=init_method)
+                    table_html = gr.HTML(value=init_table)
+                    with gr.Accordion("Raw legacy GrCF counterfactual tensor (16 × 10)", open=False):
+                        gr.Markdown(
+                            "Rows are 15-minute time steps; columns are the ten causal features "
+                            "used by the legacy A-Block model analysis.",
+                            elem_classes=["muted"],
+                        )
+                        tensor_df = gr.DataFrame(
+                            value=init_tensor,
+                            headers=list(FEATURE_NAMES),
+                            label="Legacy counterfactual tensor",
+                            interactive=False,
+                        )
+                    alert_html = gr.HTML(value=init_alert)
 
-        with gr.Row():
-            power_chart = gr.Plot(value=init_power, label="")
-        with gr.Row():
-            pf_chart = gr.Plot(value=init_pf, label="")
-        with gr.Row():
-            comp_chart = gr.Plot(value=init_comp, label="")
-        with gr.Row():
-            monthly_chart = gr.Plot(value=init_monthly, label="")
+                gr.HTML("""
+                <div class="section-card">
+                    <div class="section-badge badge-amber">MODEL VALIDATION</div>
+                    <h2>Live-meter validation experiment</h2>
+                    <p class="muted">Run the isolated 15-minute synthetic event through CAFA and GrCF. This does not modify historical telemetry.</p>
+                </div>""")
+                simulate_btn = gr.Button(
+                    "Run validation",
+                    elem_classes=["refresh-btn", "primary-action"],
+                )
+                simulation_report = gr.Markdown(
+                    "Run the experiment to view its report and graph.",
+                    elem_classes=["simulation-report"],
+                )
+                simulation_chart = gr.Plot(label="Validation results")
+                simulation_table = gr.Dataframe(
+                    headers=["Feature", "Observed injected event", "GrCF alternative"],
+                    datatype=["str", "number", "number"],
+                    interactive=False,
+                    label="Observed vs counterfactual",
+                )
 
-        # ── Section 4: Observed vs Counterfactual Table ───────────────────────
-        table_html = gr.HTML(value=init_table)
+                gr.HTML("""
+                <div class="section-card">
+                    <div class="section-badge badge-blue">INTEGRATION PIPELINE</div>
+                    <h2>Run full analysis</h2>
+                    <p class="muted">Adapter resampling → CAFA → GrCF → GridReason → audit. The fallback simulation can take 30–120 seconds.</p>
+                </div>""")
+                run_pipeline_btn = gr.Button(
+                    "Run full simulation pipeline",
+                    elem_classes=["refresh-btn"],
+                )
+                pipeline_status_md = gr.Markdown(
+                    "Run the pipeline to populate model results.",
+                    elem_classes=["simulation-report"],
+                )
+                predictions_html = gr.HTML(
+                    value="<div class='section-card'><p class='muted'>Pipeline not yet run.</p></div>"
+                )
+                grcf_panel_html = gr.HTML(
+                    value="<div class='section-card'><p class='muted'>GrCF panel will appear after a pipeline run.</p></div>"
+                )
+                audit_panel_html = gr.HTML(
+                    value="<div class='section-card'><p class='muted'>Audit panel will appear after a pipeline run.</p></div>"
+                )
 
-        # ── Section 5: Raw Tensor ─────────────────────────────────────────────
-        with gr.Accordion("&#128202; Raw Counterfactual Tensor (16 &times; 10)", open=False):
-            gr.Markdown(
-                "Each row is a 15-minute time-step. Each column is one of the 10 causal features "
-                "in the order: **Real Power (kW)**, Is Gap, Is Holiday, Is Weekend, Is Work Hour, "
-                "**Apparent Power (kVA)**, **Current Avg (A)**, **Frequency (Hz)**, "
-                "**Power Factor (%)**, **Voltage L-L Avg (V)**. "
-                "This is the GrCF output — the reconstructed normal trajectory.",
-                elem_classes=["muted"],
-            )
-            tensor_df = gr.DataFrame(
-                value=init_tensor,
-                headers=list(FEATURE_NAMES),
-                label="GrCF Counterfactual Tensor",
-                interactive=False,
-            )
+            with gr.Tab("ENTWINE Assistant"):
+                gr.HTML("""
+                <div class="section-card">
+                    <div class="section-badge badge-green">LOCAL AI ASSISTANT</div>
+                    <h2>Ask about the project or current meter data</h2>
+                    <p class="muted">Answers use local project-document retrieval plus a fresh dashboard/API snapshot. Simulator ground truth is kept distinct from historical measurements and model outputs.</p>
+                </div>""")
+                chat_status = gr.Markdown(
+                    f"Configured local model: `{OLLAMA_MODEL}`. Check that Ollama is running and the model is installed.",
+                    elem_classes=["simulation-report"],
+                )
+                with gr.Row():
+                    ollama_check_btn = gr.Button(
+                        "Check local model",
+                        elem_classes=["secondary-action"],
+                    )
+                    clear_chat_btn = gr.Button(
+                        "Clear conversation",
+                        elem_classes=["secondary-action"],
+                    )
+                with gr.Column(elem_classes=["chat-panel"]):
+                    chat_history = gr.Chatbot(
+                        value=[],
+                        height=480,
+                        label="ENTWINE Assistant",
+                        placeholder="Ask about telemetry, anomalies, simulator counters, CAFA, or GrCF.",
+                    )
+                    with gr.Row():
+                        chat_input = gr.Textbox(
+                            label="",
+                            placeholder="Ask a question about ENTWINE…",
+                            lines=2,
+                            max_lines=5,
+                            scale=8,
+                        )
+                        chat_send_btn = gr.Button(
+                            "Send",
+                            variant="primary",
+                            scale=1,
+                            elem_classes=["refresh-btn", "primary-action"],
+                        )
 
-        # ── Section 6: Isolated simulated live-meter validation ───────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">MODEL VALIDATION</div>
-            <h2>Test With Simulated Live Meter Data</h2>
-            <p class="muted">
-                This experiment does not use the database or historical anomaly event.
-                It creates a fresh <strong>15-minute meter stream</strong>, injects one known
-                high-load/low-power-factor event, and feeds that stream into the existing CAFA
-                and GrCF algorithms unchanged. Red X markers show CAFA flags; the shaded region
-                is the known injected event; the green dashed line is GrCF's alternative.
-                The report explains the measured residual and feature changes in plain English.
-            </p>
-        </div>""")
-        simulate_btn = gr.Button(
-            "Run New Live-Meter Validation",
-            elem_classes=["refresh-btn"],
-        )
-        simulation_report = gr.Markdown(
-            "Click the button to generate simulated meter data and run CAFA + GrCF.",
-            elem_classes=["simulation-report"],
-        )
-        simulation_chart = gr.Plot(label="Simulation validation")
-        simulation_table = gr.Dataframe(
-            headers=["Feature", "Observed injected event", "GrCF alternative"],
-            datatype=["str", "number", "number"],
-            interactive=False,
-            label="Observed vs GrCF alternative",
-        )
+            with gr.Tab("Powerhouse Digital Twin"):
+                build_twin_tab_contents()
 
-        # ── Section 7: Live Telemetry Panel ──────────────────────────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-amber">LIVE TELEMETRY</div>
-            <h2>One-Minute Simulated Readings</h2>
-            <p class="muted">
-                Latest readings from the live-meter service (1-min cadence).<br>
-                <strong>Red markers</strong> = ground-truth injected anomaly interval
-                (this is known metadata — not a model prediction).
-            </p>
-        </div>""")
-        live_status_md = gr.Markdown(value=simulator_status_text(), elem_classes=["simulation-report"])
-        live_telem_chart = gr.Plot(label="Live Simulated Telemetry")
-
-        # ── Section 8: Model Predictions Panel ──────────────────────────────
-        gr.HTML("""
-        <div class="section-card">
-            <div class="section-badge badge-blue">PIPELINE RUNNER</div>
-            <h2>Run Full Integration Pipeline</h2>
-            <p class="muted">
-                Runs adapter resampling → CAFA → GrCF → GridReason → Audit.
-                Uses the 14-day built-in simulation when live data is insufficient.
-                CPU-intensive: expect 30–120 seconds.
-            </p>
-        </div>""")
-        run_pipeline_btn = gr.Button("Run Full Simulation Pipeline", elem_classes=["refresh-btn"])
-        pipeline_status_md = gr.Markdown(
-            "Click **Run Full Simulation Pipeline** to execute CAFA, GrCF, and the audit.",
-            elem_classes=["simulation-report"],
-        )
-        predictions_html = gr.HTML(value="<div class='section-card'><p class='muted'>Pipeline not yet run.</p></div>")
-        grcf_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>GrCF panel will appear after pipeline run.</p></div>")
-        audit_panel_html = gr.HTML(value="<div class='section-card'><p class='muted'>Audit panel will appear after pipeline run.</p></div>")
-
-        # ── Wire up Refresh ───────────────────────────────────────────────────
-        outputs = [kpis, alert_html, method_html, power_chart, pf_chart,
-               comp_chart, monthly_chart, table_html, tensor_df]
-
-        dashboard.load(fn=refresh_all, inputs=[], outputs=outputs)
-        refresh_btn.click(fn=refresh_all, inputs=[], outputs=outputs)
-
-        # Live telemetry panel wiring
-        def _refresh_live():
-            status_txt, fig = build_live_telemetry_panel()
-            return status_txt, fig
-
-        dashboard.load(fn=_refresh_live, inputs=[], outputs=[live_status_md, live_telem_chart])
-        start_simulator_btn.click(
-            fn=lambda: build_live_telemetry_panel(),
+        legacy_outputs = [
+            kpis,
+            alert_html,
+            method_html,
+            table_html,
+            tensor_df,
+        ]
+        dashboard.load(fn=refresh_legacy_panels, inputs=[], outputs=legacy_outputs)
+        refresh_btn.click(fn=refresh_legacy_panels, inputs=[], outputs=legacy_outputs)
+        twin_graph_outputs = [
+            twin_graph_status,
+            power_chart,
+            pf_chart,
+            comp_chart,
+            monthly_chart,
+        ]
+        dashboard.load(
+            fn=refresh_twin_analysis_graphs,
             inputs=[],
-            outputs=[live_status_md, live_telem_chart],
+            outputs=twin_graph_outputs,
         )
+        refresh_btn.click(
+            fn=refresh_twin_analysis_graphs,
+            inputs=[],
+            outputs=twin_graph_outputs,
+        )
+        twin_overview_outputs = [
+            overview_sld,
+            overview_state,
+            twin_status,
+            overview_balance,
+            overview_audit,
+        ]
+        dashboard.load(fn=refresh_twin_overview, inputs=[], outputs=twin_overview_outputs)
+        refresh_btn.click(fn=refresh_twin_overview, inputs=[], outputs=twin_overview_outputs)
+        dashboard.load(fn=dashboard_ollama_status, inputs=[], outputs=[chat_status])
+        integrated_stream_outputs = [
+            simulator_status,
+            live_telem_chart,
+            twin_history_status,
+            twin_history_chart,
+        ]
+        dashboard.load(
+            fn=refresh_integrated_live_panels,
+            inputs=[],
+            outputs=integrated_stream_outputs,
+        )
+        refresh_btn.click(
+            fn=refresh_integrated_live_panels,
+            inputs=[],
+            outputs=integrated_stream_outputs,
+        )
+        refresh_streams_btn.click(
+            fn=refresh_integrated_live_panels,
+            inputs=[],
+            outputs=integrated_stream_outputs,
+        )
+        live_refresh_timer.tick(
+            fn=refresh_integrated_live_panels,
+            inputs=[],
+            outputs=integrated_stream_outputs,
+        )
+
+        def _refresh_backend_status() -> str:
+            try:
+                with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
+                    response = client.get(f"{API_BASE}/health")
+                    response.raise_for_status()
+                return "**Backend:** Online"
+            except httpx.HTTPError:
+                return "**Backend:** Unavailable — check the FastAPI service."
+
+        dashboard.load(fn=_refresh_backend_status, inputs=[], outputs=[backend_status])
 
         def _run_pipeline_and_refresh():
             pipeline = fetch_sim_pipeline_result()
-            summary = pipeline.get("summary", "Pipeline complete.")
-            pred = build_model_predictions_panel(pipeline)
-            grcf = build_grcf_panel(pipeline)
-            audit = build_cafa_audit_panel(pipeline)
-            return summary, pred, grcf, audit
+            return (
+                pipeline.get("summary", "Pipeline complete."),
+                build_model_predictions_panel(pipeline),
+                build_grcf_panel(pipeline),
+                build_cafa_audit_panel(pipeline),
+            )
+
+        def _start_simulator_and_refresh() -> tuple[str, "go.Figure", str, "go.Figure"]:
+            start_status = start_simulator_dashboard()
+            sim_status, sim_figure, twin_status, twin_figure = refresh_integrated_live_panels()
+            return f"{start_status}\n\n{sim_status}", sim_figure, twin_status, twin_figure
+
+        def _stop_simulator_and_refresh() -> tuple[str, "go.Figure", str, "go.Figure"]:
+            stop_status = stop_simulator_dashboard()
+            sim_status, sim_figure, twin_status, twin_figure = refresh_integrated_live_panels()
+            return f"{stop_status}\n\n{sim_status}", sim_figure, twin_status, twin_figure
 
         run_pipeline_btn.click(
             fn=_run_pipeline_and_refresh,
@@ -1391,14 +1827,34 @@ def build_dashboard() -> gr.Blocks:
             outputs=[simulation_report, simulation_chart, simulation_table],
         )
         start_simulator_btn.click(
-            fn=start_simulator_dashboard,
+            fn=_start_simulator_and_refresh,
             inputs=[],
-            outputs=[simulator_status],
+            outputs=integrated_stream_outputs,
         )
         stop_simulator_btn.click(
-            fn=stop_simulator_dashboard,
+            fn=_stop_simulator_and_refresh,
             inputs=[],
-            outputs=[simulator_status],
+            outputs=integrated_stream_outputs,
+        )
+        ollama_check_btn.click(
+            fn=dashboard_ollama_status,
+            inputs=[],
+            outputs=[chat_status],
+        )
+        chat_send_btn.click(
+            fn=respond_to_dashboard_chat,
+            inputs=[chat_input, chat_history],
+            outputs=[chat_input, chat_history],
+        )
+        chat_input.submit(
+            fn=respond_to_dashboard_chat,
+            inputs=[chat_input, chat_history],
+            outputs=[chat_input, chat_history],
+        )
+        clear_chat_btn.click(
+            fn=lambda: [],
+            inputs=[],
+            outputs=[chat_history],
         )
 
     return dashboard
