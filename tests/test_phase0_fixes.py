@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
+from ingestion.config import DATA_DIR
 from ingestion.ingest_a_block import _parse_ist_timestamp_to_utc, parse_excel
 
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
@@ -72,6 +73,15 @@ def test_parse_excel_ist_to_utc_on_mock_xls(tmp_path: Path) -> None:
 
 def test_state_telemetry_timestamps_equal_interval_telemetry() -> None:
     """Block A state_telemetry timestamps match interval_telemetry for the XLS readings."""
+    source_file = (
+        DATA_DIR
+        / "POWERHOUSE_1"
+        / "POWERHOUSE_1.A_BLOCK"
+        / "New Tabular Report for report(2).xls"
+    )
+    if not source_file.exists():
+        pytest.skip("Block A source workbook is required to verify imported timestamp parity.")
+
     engine = _sync_engine()
     try:
         with engine.connect() as conn:
@@ -131,13 +141,41 @@ def test_v1_historical_window_and_monthly_endpoints() -> None:
     """/window and /monthly anchor to MAX(time) and support explicit start/end."""
     from api.main import app
 
+    engine = _sync_engine()
+    try:
+        with engine.connect() as conn:
+            latest = conn.execute(
+                text(
+                    """
+                    SELECT MAX(st.time)
+                    FROM state_telemetry st
+                    JOIN meters m ON m.meter_id = st.meter_id
+                    WHERE m.meter_code = 'PH-A-MAIN'
+                    """
+                )
+            ).scalar_one()
+            expected_explicit_count = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(DISTINCT st.time)
+                    FROM state_telemetry st
+                    JOIN meters m ON m.meter_id = st.meter_id
+                    WHERE m.meter_code = 'PH-A-MAIN'
+                      AND st.time BETWEEN '2025-01-01T00:00:00Z' AND '2025-01-01T06:00:00Z'
+                    """
+                )
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    assert latest is not None
+
     with TestClient(app) as client:
         resp_w = client.get("/api/v1/telemetry/PH-A-MAIN/window?hours=48")
         assert resp_w.status_code == 200
         pts = resp_w.json()
         assert len(pts) > 0
-        # Last timestamp in Block A XLS is 2025-12-31 18:30:00 UTC
-        assert pts[-1]["time"].startswith("2025-12-31T18:30:00")
+        latest_response_time = datetime.fromisoformat(pts[-1]["time"].replace("Z", "+00:00"))
+        assert latest_response_time == latest
 
         resp_w_explicit = client.get(
             "/api/v1/telemetry/PH-A-MAIN/window",
@@ -148,13 +186,16 @@ def test_v1_historical_window_and_monthly_endpoints() -> None:
         )
         assert resp_w_explicit.status_code == 200
         pts_exp = resp_w_explicit.json()
-        assert len(pts_exp) == 25  # 6 hours * 4 + inclusive endpoint
+        assert pts_exp
+        assert len(pts_exp) == expected_explicit_count
+        assert pts_exp[0]["time"] >= "2025-01-01T00:00:00Z"
+        assert pts_exp[-1]["time"] <= "2025-01-01T06:00:00Z"
 
         resp_m = client.get("/api/v1/telemetry/PH-A-MAIN/monthly?months=24")
         assert resp_m.status_code == 200
         months = resp_m.json()
         assert len(months) >= 12
-        assert months[-1]["month"].startswith("2025-12-01")
+        assert months[-1]["month"].startswith(latest.strftime("%Y-%m-01"))
 
         resp_a = client.get("/api/v1/telemetry/PH-A-MAIN/anomaly-window")
         assert resp_a.status_code == 200

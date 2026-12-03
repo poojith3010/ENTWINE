@@ -10,6 +10,8 @@ from ingestion.config import DATA_DIR
 
 class TestRerun(unittest.TestCase):
     def test_discover_sources_all_files(self):
+        if not DATA_DIR.is_dir():
+            self.skipTest("The real-time energy source data directory is not present.")
         discovered = discover_sources()
         self.assertEqual(len(discovered), 29)
 
@@ -23,6 +25,8 @@ class TestRerun(unittest.TestCase):
         self.assertEqual(categories.count("incident"), 3)
 
     def test_sha256_checksum_unique(self):
+        if not DATA_DIR.is_dir():
+            self.skipTest("The real-time energy source data directory is not present.")
         discovered = discover_sources()
         checksums = [f.sha256_checksum for f in discovered]
         self.assertEqual(len(checksums), len(set(checksums)))
