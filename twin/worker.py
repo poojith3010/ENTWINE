@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from twin.adapters.replay import ReplayAdapter
 from twin.jobs import process_jobs
+from twin.live import LiveTwinFeed
 from twin.sync.loop import run_sync
 
 
@@ -35,6 +36,11 @@ def main() -> int:
     p_jobs = sub.add_parser("jobs", help="Run async twin_jobs polling worker")
     p_jobs.add_argument("--once", action="store_true", help="Process queued jobs once and exit")
     p_jobs.add_argument("--max-jobs", type=int, default=None, help="Maximum jobs to process")
+
+    p_live = sub.add_parser("live", help="Run continuous live twin feed into twin_state")
+    p_live.add_argument("--interval-sec", type=float, default=5.0, help="Seconds between live ticks")
+    p_live.add_argument("--max-ticks", type=int, default=0, help="0 = run until interrupted")
+    p_live.add_argument("--seed", type=int, default=20261203, help="Random seed")
 
     args = parser.parse_args()
     logging.basicConfig(
@@ -67,6 +73,27 @@ def main() -> int:
         failed = sum(1 for o in outcomes if o["status"] == "failed")
         print(f"Jobs processed={len(outcomes)} done={done} failed={failed}")
         return 0 if failed == 0 else 1
+
+    if args.command == "live":
+        feed = LiveTwinFeed(
+            interval_sec=args.interval_sec,
+            max_ticks=args.max_ticks,
+            seed=args.seed,
+        )
+        feed.start()
+        try:
+            while feed.status.status == "running":
+                import time as _time
+                _time.sleep(0.5)
+        except KeyboardInterrupt:
+            feed.stop()
+        st = feed.status
+        print(
+            f"Live feed {st.status}: sync_run_id={st.sync_run_id} "
+            f"ticks={st.ticks_ingested} episodes={st.episodes_detected} "
+            f"jobs_queued={st.grcf_jobs_queued}"
+        )
+        return 0 if st.error is None else 1
 
     return 1
 
