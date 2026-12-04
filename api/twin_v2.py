@@ -22,9 +22,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.db import PROJECT_ROOT, SESSION_FACTORY, get_db
 from models.twin_data_connector import INTERVAL_METRIC_COLUMNS
 from registry.resolve import ASSET_CODE_TO_SOURCE, is_in_scope_asset, resolve_asset_code
+from twin.adapters.scada import ScadaConnectorRunner
 from twin.forecast import forecast_real_power, forecast_target_date
 from twin.jobs import process_jobs
 from twin.live import LiveTwinFeed, LiveTwinIngestor, check_twin_readiness
+from twin.monitoring import compute_operational_monitoring
 from twin.scenarios.pf_correction import compute_pf_correction
 
 router = APIRouter(prefix="/api/v2/twin", tags=["twin-v2"])
@@ -33,6 +35,7 @@ _REPLAY_PROC: subprocess.Popen[bytes] | None = None
 _ACTIVE_SYNC_RUN_ID: str | None = None
 _LIVE_INGESTOR: LiveTwinIngestor | None = None
 _LIVE_FEED: LiveTwinFeed | None = None
+_CONNECTOR_RUNNER: ScadaConnectorRunner | None = None
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -297,12 +300,24 @@ async def get_twin_power_forecast(
     query = text(
         """
         WITH latest AS (
-            SELECT MAX(h.time) AS max_time
-            FROM twin_state_history h
-            JOIN measurement_sources ms
-              ON ms.measurement_source_id = h.measurement_source_id
-            WHERE ms.entwine_asset_code = :asset_code
-              AND h.real_power_kw IS NOT NULL
+            SELECT COALESCE(
+                (
+                    SELECT ts.as_of_time
+                    FROM twin_state ts
+                    JOIN measurement_sources ms_ts
+                      ON ms_ts.measurement_source_id = ts.measurement_source_id
+                    WHERE ms_ts.entwine_asset_code = :asset_code
+                    LIMIT 1
+                ),
+                (
+                    SELECT MAX(h2.time)
+                    FROM twin_state_history h2
+                    JOIN measurement_sources ms_h2
+                      ON ms_h2.measurement_source_id = h2.measurement_source_id
+                    WHERE ms_h2.entwine_asset_code = :asset_code
+                      AND h2.real_power_kw IS NOT NULL
+                )
+            ) AS max_time
         )
         SELECT h.time, h.real_power_kw
         FROM twin_state_history h
@@ -1247,3 +1262,100 @@ async def update_anomaly_status(
     except SQLAlchemyError as exc:
         await db.rollback()
         raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+class ConnectorStartRequest(BaseModel):
+    """Configuration for starting a real SCADA/HTTP/CSV connector."""
+
+    connector_type: str = Field(..., pattern="^(csv_drop|http_poll|modbus_tcp)$")
+    poll_interval_sec: float = Field(default=15.0, ge=0.5, le=3600.0)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+def _connector_status_payload() -> dict[str, Any]:
+    runner = _CONNECTOR_RUNNER
+    if runner is None:
+        return {
+            "status": "stopped",
+            "connector_type": "none",
+            "target": "",
+            "poll_interval_sec": 15.0,
+            "polls_completed": 0,
+            "ticks_ingested": 0,
+            "last_poll_time": None,
+            "last_error": None,
+        }
+    st = runner.status
+    return {
+        "status": st.status,
+        "connector_type": st.connector_type,
+        "target": st.target,
+        "poll_interval_sec": st.poll_interval_sec,
+        "polls_completed": st.polls_completed,
+        "ticks_ingested": st.ticks_ingested,
+        "last_poll_time": st.last_poll_time,
+        "last_error": st.last_error,
+    }
+
+
+@router.get("/monitoring", status_code=status.HTTP_200_OK)
+async def get_twin_monitoring() -> dict[str, Any]:
+    """Return operational monitoring metrics across assets, checks, jobs, and connectors."""
+    loop = asyncio.get_running_loop()
+    report = await loop.run_in_executor(None, compute_operational_monitoring)
+    report["connector"] = _connector_status_payload()
+    report["live_feed_status"] = _LIVE_FEED.status.status if _LIVE_FEED else "stopped"
+    return report
+
+
+@router.get("/connector/status", status_code=status.HTTP_200_OK)
+async def get_connector_status() -> dict[str, Any]:
+    """Return status of the active real SCADA/HTTP/CSV connector."""
+    return _connector_status_payload()
+
+
+@router.post("/connector/start", status_code=status.HTTP_200_OK)
+async def start_connector(request: ConnectorStartRequest) -> dict[str, Any]:
+    """Start a real telemetry connector (``csv_drop``, ``http_poll``, or ``modbus_tcp``)."""
+    global _CONNECTOR_RUNNER
+    if _CONNECTOR_RUNNER is not None and _CONNECTOR_RUNNER.status.status == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Telemetry connector is already running.",
+        )
+    try:
+        runner = ScadaConnectorRunner(
+            connector_type=request.connector_type,
+            config=request.config,
+            poll_interval_sec=request.poll_interval_sec,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    runner.start()
+    _CONNECTOR_RUNNER = runner
+    return _connector_status_payload()
+
+
+@router.post("/connector/poll-once", status_code=status.HTTP_200_OK)
+async def poll_connector_once(request: ConnectorStartRequest) -> dict[str, Any]:
+    """Execute one synchronous poll cycle for a configured real telemetry connector."""
+    try:
+        runner = ScadaConnectorRunner(
+            connector_type=request.connector_type,
+            config=request.config,
+            poll_interval_sec=request.poll_interval_sec,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    loop = asyncio.get_running_loop()
+    outcome = await loop.run_in_executor(None, runner.poll_once)
+    return {"outcome": outcome, "connector": {**runner.status.__dict__}}
+
+
+@router.post("/connector/stop", status_code=status.HTTP_200_OK)
+async def stop_connector() -> dict[str, Any]:
+    """Stop the active telemetry connector cleanly."""
+    if _CONNECTOR_RUNNER is not None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _CONNECTOR_RUNNER.stop)
+    return _connector_status_payload()

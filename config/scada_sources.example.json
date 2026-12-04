@@ -1,0 +1,16 @@
+{
+  "connector_type": "csv_drop",
+  "poll_interval_sec": 15.0,
+  "config": {
+    "drop_dir": "data/live_drop",
+    "default_tz": "IST",
+    "field_map": {
+      "Real Power (kW)": "real_power_kw",
+      "Power Factor (%)": "power_factor_pct",
+      "Current Avg (A)": "current_avg_a",
+      "Voltage L-L Avg (V)": "voltage_ll_avg_v",
+      "Voltage L-N Avg (V)": "voltage_ln_avg_v",
+      "Frequency (Hz)": "frequency_hz"
+    }
+  }
+}

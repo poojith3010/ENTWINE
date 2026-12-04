@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 from twin.adapters.replay import ReplayAdapter
+from twin.adapters.scada import ScadaConnectorRunner
 from twin.jobs import process_jobs
 from twin.live import LiveTwinFeed
 from twin.sync.loop import run_sync
@@ -41,6 +42,10 @@ def main() -> int:
     p_live.add_argument("--interval-sec", type=float, default=5.0, help="Seconds between live ticks")
     p_live.add_argument("--max-ticks", type=int, default=0, help="0 = run until interrupted")
     p_live.add_argument("--seed", type=int, default=20261203, help="Random seed")
+
+    p_conn = sub.add_parser("connector", help="Run real SCADA/HTTP/CSV connector into twin_state")
+    p_conn.add_argument("--config", type=str, required=True, help="Path to connector JSON config")
+    p_conn.add_argument("--once", action="store_true", help="Poll once and exit")
 
     args = parser.parse_args()
     logging.basicConfig(
@@ -94,6 +99,33 @@ def main() -> int:
             f"jobs_queued={st.grcf_jobs_queued}"
         )
         return 0 if st.error is None else 1
+
+    if args.command == "connector":
+        import json
+        from pathlib import Path
+        cfg_payload = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        runner = ScadaConnectorRunner(
+            connector_type=str(cfg_payload["connector_type"]),
+            config=cfg_payload.get("config") or {},
+            poll_interval_sec=float(cfg_payload.get("poll_interval_sec", 15.0)),
+        )
+        if args.once:
+            res = runner.poll_once()
+            print(json.dumps(res, indent=2))
+            return 0 if not res.get("errors") else 1
+        runner.start()
+        try:
+            while runner.status.status == "running":
+                import time as _time
+                _time.sleep(0.5)
+        except KeyboardInterrupt:
+            runner.stop()
+        st = runner.status
+        print(
+            f"Connector {st.status} ({st.connector_type}): "
+            f"polls={st.polls_completed} ticks={st.ticks_ingested} error={st.last_error}"
+        )
+        return 0 if st.last_error is None else 1
 
     return 1
 
