@@ -417,3 +417,24 @@ latest twin reading. It uses all available history, reports daily energy and
 horizon-matched backtests when possible, and warns about stale inputs. See
 [docs/twin/FORECASTING.md](docs/twin/FORECASTING.md) for its method and
 limitations.
+
+---
+
+### Step 15: Turnkey Live Digital Twin Launch (Recommended)
+
+Check readiness, automatically bootstrap any missing twin state/models, and launch all services (FastAPI + async GrCF job worker + live telemetry feed + Gradio dashboard):
+
+```powershell
+# 1. Check operational readiness only
+python -m twin.ready --check
+
+# 2. Bootstrap (if needed) and launch the full live Digital Twin stack
+python -m twin.ready --bootstrap --serve --live
+```
+
+Additional Live Digital Twin v2 endpoints:
+- `GET /api/v2/twin/readiness` — full DB, migration, model, and worker readiness report
+- `POST /api/v2/twin/ingest` — push real-time telemetry directly into `twin_state` (`source_mode='live'`)
+- `POST /api/v2/twin/live/start`, `POST /api/v2/twin/live/stop`, `GET /api/v2/twin/live/status` — continuous live feed worker
+- `POST /api/v2/twin/jobs/process` — trigger async GrCF + GridReason job processing on demand
+- `PATCH /api/v2/twin/anomalies/{anomaly_id}/status` — operator triage (`new`, `acknowledged`, `resolved`, `false_positive`)

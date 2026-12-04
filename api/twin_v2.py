@@ -23,12 +23,16 @@ from api.db import PROJECT_ROOT, SESSION_FACTORY, get_db
 from models.twin_data_connector import INTERVAL_METRIC_COLUMNS
 from registry.resolve import ASSET_CODE_TO_SOURCE, is_in_scope_asset, resolve_asset_code
 from twin.forecast import forecast_real_power, forecast_target_date
+from twin.jobs import process_jobs
+from twin.live import LiveTwinFeed, LiveTwinIngestor, check_twin_readiness
 from twin.scenarios.pf_correction import compute_pf_correction
 
 router = APIRouter(prefix="/api/v2/twin", tags=["twin-v2"])
 
 _REPLAY_PROC: subprocess.Popen[bytes] | None = None
 _ACTIVE_SYNC_RUN_ID: str | None = None
+_LIVE_INGESTOR: LiveTwinIngestor | None = None
+_LIVE_FEED: LiveTwinFeed | None = None
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -321,15 +325,22 @@ async def get_twin_power_forecast(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"No twin real-power history is available for '{canonical}'.",
         )
+    loop = asyncio.get_running_loop()
     try:
         if target_date is not None:
-            forecast = forecast_target_date(
-                history,
-                target_date=target_date,
-                timezone_name=timezone_name,
+            forecast = await loop.run_in_executor(
+                None,
+                lambda: forecast_target_date(
+                    history,
+                    target_date=target_date,
+                    timezone_name=timezone_name,
+                ),
             )
         else:
-            forecast = forecast_real_power(history, horizon_hours=horizon_hours)
+            forecast = await loop.run_in_executor(
+                None,
+                lambda: forecast_real_power(history, horizon_hours=horizon_hours),
+            )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"asset_code": canonical, **forecast}
@@ -1026,4 +1037,213 @@ async def get_twin_topology(db: AsyncSession = Depends(get_db)) -> dict[str, Any
             "edges": [_serialize_row(dict(r)) for r in e_res.mappings().all()],
         }
     except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc
+
+
+# ── Live Twin Operations, Readiness & Triage ──────────────────────────────────
+
+
+class LiveIngestRequest(BaseModel):
+    """Real-time telemetry push payload across one or more Powerhouse 1 assets."""
+
+    timestamp: datetime | None = None
+    readings: dict[str, dict[str, float | None]] = Field(..., min_length=1)
+    auto_queue_grcf: bool = True
+
+
+class LiveFeedStartRequest(BaseModel):
+    """Configuration for starting the continuous live twin telemetry stream."""
+
+    interval_sec: float = Field(default=5.0, ge=0.2, le=3600.0)
+    max_ticks: int = Field(default=0, ge=0, le=10000)
+    seed: int = 20261203
+    inject_fault_on_tick: int | None = Field(default=None, ge=1)
+    fault_asset: str = "PH-01-A"
+
+
+class AnomalyStatusUpdateRequest(BaseModel):
+    """Operator triage update for a detected anomaly episode."""
+
+    status: str = Field(..., pattern="^(new|acknowledged|resolved|false_positive)$")
+
+
+@router.get("/readiness")
+async def get_twin_readiness() -> dict[str, Any]:
+    """Return live operational readiness of the Powerhouse 1 Digital Twin."""
+    loop = asyncio.get_running_loop()
+    report = await loop.run_in_executor(None, check_twin_readiness)
+    feed = _LIVE_FEED
+    report["live_feed_status"] = feed.status.status if feed is not None else "stopped"
+    report["replay_worker_alive"] = _REPLAY_PROC is not None and _REPLAY_PROC.poll() is None
+    return report
+
+
+@router.post("/ingest", status_code=status.HTTP_200_OK)
+async def ingest_live_telemetry(request: LiveIngestRequest) -> dict[str, Any]:
+    """Ingest a live telemetry tick directly into ``twin_state`` (``source_mode = 'live'``)."""
+    global _LIVE_INGESTOR
+    for asset_key in request.readings:
+        if not is_in_scope_asset(asset_key):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Asset '{asset_key}' is unknown or out of scope for Powerhouse 1.",
+            )
+
+    if _LIVE_INGESTOR is None:
+        _LIVE_INGESTOR = LiveTwinIngestor(enable_scoring=True)
+
+    loop = asyncio.get_running_loop()
+    try:
+        res = await loop.run_in_executor(
+            None,
+            lambda: _LIVE_INGESTOR.ingest_tick(  # type: ignore[union-attr]
+                request.timestamp,
+                request.readings,
+                auto_queue_grcf=request.auto_queue_grcf,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Live ingestion failed: {exc}") from exc
+
+    return {
+        "sync_run_id": res.sync_run_id,
+        "source_mode": "live",
+        "timestamp": _iso_utc(res.timestamp),
+        "assets_updated": res.assets_updated,
+        "checks_flagged": res.checks_flagged,
+        "balance_rows": res.balance_rows,
+        "episodes_upserted": res.episodes_upserted,
+        "grcf_jobs_queued": res.grcf_jobs_queued,
+        "residuals_kw": res.residuals_kw,
+    }
+
+
+@router.post("/live/start", status_code=status.HTTP_200_OK)
+async def start_live_twin_feed(request: LiveFeedStartRequest) -> dict[str, Any]:
+    """Start the continuous live twin telemetry stream (``source_mode = 'live'``)."""
+    global _LIVE_FEED
+    if _REPLAY_PROC is not None and _REPLAY_PROC.poll() is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stop historical replay before starting the live twin feed.",
+        )
+    if _LIVE_FEED is not None and _LIVE_FEED.status.status == "running":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Live twin feed is already running.",
+        )
+
+    canonical_fault_asset = resolve_asset_code(request.fault_asset)
+    if not is_in_scope_asset(canonical_fault_asset):
+        raise HTTPException(status_code=422, detail=f"Invalid fault_asset '{request.fault_asset}'.")
+
+    feed = LiveTwinFeed(
+        interval_sec=request.interval_sec,
+        max_ticks=request.max_ticks,
+        seed=request.seed,
+        inject_fault_on_tick=request.inject_fault_on_tick,
+        fault_asset=canonical_fault_asset,
+    )
+    feed.start()
+    _LIVE_FEED = feed
+    st = feed.status
+    return {
+        "status": st.status,
+        "source_mode": "live",
+        "sync_run_id": st.sync_run_id,
+        "ticks_ingested": st.ticks_ingested,
+        "interval_sec": st.interval_sec,
+    }
+
+
+@router.post("/live/stop", status_code=status.HTTP_200_OK)
+async def stop_live_twin_feed() -> dict[str, Any]:
+    """Stop the active live twin telemetry stream."""
+    if _LIVE_FEED is not None:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _LIVE_FEED.stop)
+    return await get_live_twin_status()
+
+
+@router.get("/live/status", status_code=status.HTTP_200_OK)
+async def get_live_twin_status() -> dict[str, Any]:
+    """Return status and counters for the live twin telemetry feed."""
+    if _LIVE_FEED is None:
+        return {
+            "status": "stopped",
+            "source_mode": "live",
+            "sync_run_id": _LIVE_INGESTOR.sync_run_id if _LIVE_INGESTOR else None,
+            "ticks_ingested": 0,
+            "episodes_detected": 0,
+            "grcf_jobs_queued": 0,
+            "last_tick_time": None,
+            "interval_sec": 5.0,
+            "error": None,
+        }
+    st = _LIVE_FEED.status
+    return {
+        "status": st.status,
+        "source_mode": "live",
+        "sync_run_id": st.sync_run_id,
+        "ticks_ingested": st.ticks_ingested,
+        "episodes_detected": st.episodes_detected,
+        "grcf_jobs_queued": st.grcf_jobs_queued,
+        "last_tick_time": st.last_tick_time,
+        "interval_sec": st.interval_sec,
+        "error": st.error,
+    }
+
+
+@router.post("/jobs/process", status_code=status.HTTP_200_OK)
+async def process_pending_twin_jobs(
+    max_jobs: int = Query(default=5, ge=1, le=100),
+) -> dict[str, Any]:
+    """Process queued GrCF + GridReason explanation jobs synchronously on demand."""
+    loop = asyncio.get_running_loop()
+    try:
+        outcomes = await loop.run_in_executor(
+            None, lambda: process_jobs(once=True, max_jobs=max_jobs)
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Job processing failed: {exc}") from exc
+    done = sum(1 for o in outcomes if o.get("status") == "done")
+    failed = sum(1 for o in outcomes if o.get("status") == "failed")
+    return {
+        "processed": len(outcomes),
+        "done": done,
+        "failed": failed,
+        "outcomes": outcomes,
+    }
+
+
+@router.patch("/anomalies/{anomaly_id}/status", status_code=status.HTTP_200_OK)
+async def update_anomaly_status(
+    anomaly_id: int,
+    request: AnomalyStatusUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Update operator triage status on an anomaly episode."""
+    try:
+        res = await db.execute(
+            text(
+                """
+                UPDATE anomaly_events
+                SET status = :new_status
+                WHERE anomaly_id = :aid
+                RETURNING anomaly_id, asset_code, status, severity, explanation_status
+                """
+            ),
+            {"new_status": request.status, "aid": anomaly_id},
+        )
+        row = res.mappings().first()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Anomaly {anomaly_id} not found.")
+        await db.commit()
+        return _serialize_row(dict(row))
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        await db.rollback()
         raise HTTPException(status_code=503, detail="Twin database unavailable.") from exc

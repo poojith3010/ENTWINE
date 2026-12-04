@@ -43,6 +43,8 @@ from dashboard.twin_view import (
     build_twin_tab_contents,
     refresh_twin_history_panel,
     refresh_twin_overview,
+    start_live_twin_ui,
+    stop_live_twin_ui,
 )
 from interrogation.ollama_chat import (
     OLLAMA_MODEL,
@@ -142,14 +144,35 @@ class DashboardState:
     @property
     def anomaly_time(self) -> str:
         if self.event:
-            return self.event.get("time", "Unknown")
+            return self.event.get("peak_time") or self.event.get("time", "Unknown")
         return "Unknown"
 
     @property
     def tensor(self) -> list[list[float]]:
-        if self.event:
-            return self.event.get("counterfactual_data", [])
+        if not self.event:
+            return []
+        raw = self.event.get("counterfactual_data")
+        if isinstance(raw, dict):
+            values = raw.get("values")
+            return values if isinstance(values, list) else []
+        if isinstance(raw, list):
+            return raw
         return []
+
+    def tensor_value(self, feature_name: str, default_idx: int) -> float | None:
+        """Return step-0 value for ``feature_name`` across v1 list and v2 dict payloads."""
+        rows = self.tensor
+        if not rows or not isinstance(rows[0], (list, tuple)):
+            return None
+        step0 = rows[0]
+        raw = self.event.get("counterfactual_data") if self.event else None
+        if isinstance(raw, dict) and isinstance(raw.get("features"), list):
+            try:
+                idx = raw["features"].index(feature_name)
+                return float(step0[idx]) if idx < len(step0) else None
+            except ValueError:
+                return None
+        return float(step0[default_idx]) if default_idx < len(step0) else None
 
     @property
     def explanation(self) -> str:
@@ -310,7 +333,7 @@ def start_simulator_dashboard() -> str:
             response = client.post(
                 f"{API_BASE}/api/v1/simulator/start",
                 json={
-                    "simulation_id": f"dashboard-demo-{uuid4().hex}",
+                    "simulation_id": f"validation-ph-a-{uuid4().hex[:12]}",
                     "duration_minutes": 15,
                     "interval_seconds": 1.0,
                     "abnormal_start_minute": 5,
@@ -430,12 +453,10 @@ def build_power_chart(state: DashboardState) -> go.Figure:
     ))
 
     # ── Counterfactual overlay (what GrCF says it should have been) ────────────
-    tensor = state.tensor
-    if tensor and state.anomaly_time != "Unknown":
+    cf_power = state.tensor_value("real_power_kw", 0)
+    if cf_power is not None and state.anomaly_time != "Unknown":
         try:
-            anomaly_dt = datetime.fromisoformat(state.anomaly_time.replace("Z", "+00:00"))
-            # Step 0 of counterfactual = what the system should look like at anomaly time
-            cf_power = tensor[0][0]  # FEATURE_NAMES[0] = real_power_kw
+            datetime.fromisoformat(state.anomaly_time.replace("Z", "+00:00"))
 
             fig.add_trace(go.Scatter(
                 x=[state.anomaly_time],
@@ -601,9 +622,8 @@ def build_pf_chart(state: DashboardState) -> go.Figure:
                   annotation_font=dict(color=GREEN, size=10))
 
     # Counterfactual expected PF
-    tensor = state.tensor
-    if tensor:
-        cf_pf = tensor[0][8]  # FEATURE_NAMES[8] = power_factor_pct
+    cf_pf = state.tensor_value("power_factor_pct", 8)
+    if cf_pf is not None:
         fig.add_hline(y=cf_pf, line_dash="dash", line_color=GREEN, line_width=1.5,
                       annotation_text=f"Expected: {cf_pf:.1f}%",
                       annotation_font_color=GREEN)
@@ -649,14 +669,14 @@ def build_comparison_chart(state: DashboardState) -> go.Figure:
 
     # Map counterfactual to same labels
     cf_map = {
-        "Real Power (kW)": cf_step[0],
-        "Apparent Power (kVA)": cf_step[5],
-        "Current Avg (A)": cf_step[6],
-        "Frequency (Hz)": cf_step[7],
-        "Power Factor (%)": cf_step[8],
+        "Real Power (kW)": state.tensor_value("real_power_kw", 0),
+        "Apparent Power (kVA)": state.tensor_value("apparent_power_kva", 5),
+        "Current Avg (A)": state.tensor_value("current_avg_a", 6),
+        "Frequency (Hz)": state.tensor_value("frequency_hz", 7),
+        "Power Factor (%)": state.tensor_value("power_factor_pct", 8),
     }
 
-    labels = [l for l in cf_map if l in observed_map]
+    labels = [l for l, v in cf_map.items() if l in observed_map and v is not None]
     obs_vals = [observed_map.get(l, 0) or 0 for l in labels]
     cf_vals = [cf_map.get(l, 0) or 0 for l in labels]
 
@@ -836,11 +856,15 @@ def build_comparison_table(state: DashboardState) -> str:
             break
 
     cf_vals = {
-        "Real Power (kW)":      cf_step[0],
-        "Apparent Power (kVA)": cf_step[5],
-        "Current Avg (A)":      cf_step[6],
-        "Frequency (Hz)":       cf_step[7],
-        "Power Factor (%)":     cf_step[8],
+        label: val
+        for label, val in (
+            ("Real Power (kW)", state.tensor_value("real_power_kw", 0)),
+            ("Apparent Power (kVA)", state.tensor_value("apparent_power_kva", 5)),
+            ("Current Avg (A)", state.tensor_value("current_avg_a", 6)),
+            ("Frequency (Hz)", state.tensor_value("frequency_hz", 7)),
+            ("Power Factor (%)", state.tensor_value("power_factor_pct", 8)),
+        )
+        if val is not None
     }
 
     rows_html = ""
@@ -1516,6 +1540,79 @@ def refresh_pipeline_panels() -> tuple[str, str, str]:
         build_cafa_audit_panel(pipeline),
     )
 
+def build_twin_operations_header() -> tuple[str, str]:
+    """Build dynamic hero status pill and Powerhouse 1 operational KPI strip."""
+    try:
+        with httpx.Client(timeout=REQUEST_TIMEOUT, trust_env=False) as client:
+            r_resp = client.get(f"{API_BASE}/api/v2/twin/readiness")
+            r_resp.raise_for_status()
+            readiness = r_resp.json()
+            s_resp = client.get(f"{API_BASE}/api/v2/twin/state")
+            states = s_resp.json() if s_resp.status_code == 200 else []
+    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        pill = (
+            "<div style='text-align:right'>"
+            "<div class='status-pill' style='background:rgba(214,69,69,.18);color:#fecaca !important;'>BACKEND OFFLINE</div>"
+            "<div style='color:#c7d2e8;font-size:12px;margin-top:10px;'>Start API &amp; TimescaleDB</div>"
+            "</div>"
+        )
+        strip = (
+            "<div class='kpi-strip'>"
+            f"<div class='kpi-card kpi-bad'><div class='kpi-value'>OFFLINE</div>"
+            f"<div class='kpi-label'>FastAPI/DB unavailable ({type(exc).__name__})</div></div>"
+            "</div>"
+        )
+        return pill, strip
+
+    mode = str(readiness.get("source_mode") or "uninitialized").upper()
+    live_running = readiness.get("live_feed_status") == "running"
+    mode_label = "LIVE (STREAMING)" if live_running else mode
+    pill_style = (
+        "background:rgba(16,185,129,.22);color:#6ee7b7 !important;"
+        if mode == "LIVE" or live_running
+        else "background:rgba(5,150,105,.12);color:#047857 !important;"
+    )
+    if readiness.get("status") != "ready":
+        pill_style = "background:rgba(245,158,11,.22);color:#fde68a !important;"
+
+    pill = (
+        "<div style='text-align:right'>"
+        f"<div class='status-pill' style='{pill_style}'>SOURCE MODE &middot; {mode_label}</div>"
+        f"<div style='color:#c7d2e8;font-size:12px;margin-top:10px;'>Twin status: {readiness.get('status', 'unknown')}</div>"
+        "</div>"
+    )
+
+    main_vcb = next(
+        (s for s in states if isinstance(s, dict) and s.get("asset_code") == "PH-01-MAIN-VCB"),
+        {},
+    )
+    main_kw = main_vcb.get("real_power_kw")
+    main_kw_str = f"{float(main_kw):.1f} kW" if main_kw is not None else "—"
+    active_count = sum(
+        1 for s in states if isinstance(s, dict) and s.get("source_status") == "active"
+    )
+    cafa_n = readiness.get("cafa_models_active", 0)
+    grcf_n = readiness.get("grcf_models_active", 0)
+    open_anom = readiness.get("open_anomalies", 0)
+    queued = readiness.get("queued_grcf_jobs", 0)
+    blockers = readiness.get("blockers") or []
+    blocker_note = (
+        f"<p class='muted' style='color:{AMBER};margin-top:6px;'>&#9888; Setup needed: {'; '.join(str(b) for b in blockers)}</p>"
+        if blockers
+        else ""
+    )
+
+    strip = f"""
+    <div class="kpi-strip">
+        <div class="kpi-card kpi-live"><div class="kpi-value">{main_kw_str}</div><div class="kpi-label">Main VCB Load (PH-01-MAIN-VCB)</div></div>
+        <div class="kpi-card"><div class="kpi-value">{active_count} / {readiness.get('twin_state_rows', len(states))}</div><div class="kpi-label">Active Twin Assets</div></div>
+        <div class="kpi-card"><div class="kpi-value">{mode_label}</div><div class="kpi-label">Digital Twin Mode</div></div>
+        <div class="kpi-card"><div class="kpi-value">{cafa_n} / {grcf_n}</div><div class="kpi-label">CAFA / GrCF Models</div></div>
+        <div class="kpi-card {'kpi-alert' if open_anom else ''}"><div class="kpi-value">{open_anom}</div><div class="kpi-label">Open Episodes (Queued jobs: {queued})</div></div>
+    </div>{blocker_note}"""
+    return pill, strip
+
+
 def build_dashboard() -> gr.Blocks:
     """Construct the product-style ENTWINE operator dashboard."""
     state = fetch_state()
@@ -1526,20 +1623,21 @@ def build_dashboard() -> gr.Blocks:
     init_tensor = build_tensor_viewer(state)
 
     with gr.Blocks(title="ENTWINE Digital Twin: Powerhouse 1") as dashboard:
-        gr.HTML("""
-        <section class="hero">
-            <div class="hero-inner">
+        with gr.Row(elem_classes=["hero"]):
+            with gr.Column(scale=3):
+                gr.HTML("""
                 <div>
                     <div class="hero-badge">ENERGY DIGITAL TWIN &middot; KCT POWERHOUSE 1</div>
                     <h1>Powerhouse 1 Operations</h1>
-                    <p>Telemetry, anomaly intelligence, counterfactual analysis, and a local AI assistant.</p>
-                </div>
-                <div style="text-align:right">
-                    <div class="status-pill">SOURCE MODE &middot; REPLAY</div>
-                    <div style="color:#c7d2e8;font-size:12px;margin-top:10px;">Live operations workspace</div>
-                </div>
-            </div>
-        </section>""")
+                    <p>Live telemetry ingestion, physics checks, cached CAFA/GrCF intelligence, forecasting, and operator AI.</p>
+                </div>""")
+            with gr.Column(scale=1):
+                hero_mode_pill = gr.HTML(
+                    "<div style='text-align:right'>"
+                    "<div class='status-pill'>CHECKING TWIN MODE&hellip;</div>"
+                    "<div style='color:#c7d2e8;font-size:12px;margin-top:10px;'>Live operations workspace</div>"
+                    "</div>"
+                )
 
         with gr.Row():
             refresh_btn = gr.Button(
@@ -1550,16 +1648,28 @@ def build_dashboard() -> gr.Blocks:
 
         with gr.Tabs(elem_classes=["dashboard-tabs"]):
             with gr.Tab("Overview"):
+                overview_twin_kpis = gr.HTML(
+                    "<div class='kpi-strip'><div class='kpi-card'><div class='kpi-value'>Loading&hellip;</div>"
+                    "<div class='kpi-label'>Powerhouse 1 Digital Twin State</div></div></div>"
+                )
                 gr.HTML("""
                 <div class="section-card">
-                    <div class="section-badge badge-blue">LIVE SIMULATOR + DIGITAL TWIN</div>
-                    <h2>Integrated monitoring</h2>
-                    <p class="muted">Both streams refresh together but remain separately labelled: the simulator is synthetic PH-A-MAIN data; the twin chart is replayed PH-01-MAIN-VCB history. Simulator readings are not written into twin state.</p>
+                    <div class="section-badge badge-blue">POWERHOUSE 1 DIGITAL TWIN &amp; VALIDATION STREAMS</div>
+                    <h2>Integrated live operations</h2>
+                    <p class="muted">Operate the 9-asset Powerhouse 1 Digital Twin in <strong>live</strong> mode (writing telemetry, physics checks, energy balance, and CAFA/GrCF events into <code>twin_state</code>) alongside the isolated PH-A-MAIN 1-minute validation sandbox.</p>
                 </div>""")
                 with gr.Row():
+                    overview_live_start_btn = gr.Button(
+                        "Start live twin",
+                        elem_classes=["refresh-btn", "primary-action"],
+                    )
+                    overview_live_stop_btn = gr.Button(
+                        "Stop live twin",
+                        elem_classes=["secondary-action"],
+                    )
                     start_simulator_btn = gr.Button(
                         "Start simulator",
-                        elem_classes=["refresh-btn", "primary-action"],
+                        elem_classes=["secondary-action"],
                     )
                     stop_simulator_btn = gr.Button(
                         "Stop simulator",
@@ -1721,7 +1831,7 @@ def build_dashboard() -> gr.Blocks:
                         )
 
             with gr.Tab("Powerhouse Digital Twin"):
-                build_twin_tab_contents()
+                build_twin_tab_contents(dashboard)
 
         legacy_outputs = [
             kpis,
@@ -1796,6 +1906,27 @@ def build_dashboard() -> gr.Blocks:
                 return "**Backend:** Unavailable — check the FastAPI service."
 
         dashboard.load(fn=_refresh_backend_status, inputs=[], outputs=[backend_status])
+        refresh_btn.click(fn=_refresh_backend_status, inputs=[], outputs=[backend_status])
+        header_outputs = [hero_mode_pill, overview_twin_kpis]
+        dashboard.load(fn=build_twin_operations_header, inputs=[], outputs=header_outputs)
+        refresh_btn.click(fn=build_twin_operations_header, inputs=[], outputs=header_outputs)
+        live_refresh_timer.tick(fn=build_twin_operations_header, inputs=[], outputs=header_outputs)
+
+        def _start_live_twin_overview():
+            msg = start_live_twin_ui(5.0)
+            pill, strip = build_twin_operations_header()
+            sim_status, sim_fig, twin_hist_st, twin_hist_fig = refresh_integrated_live_panels()
+            return pill, strip, sim_status, sim_fig, f"{msg}\n\n{twin_hist_st}", twin_hist_fig
+
+        def _stop_live_twin_overview():
+            msg = stop_live_twin_ui()
+            pill, strip = build_twin_operations_header()
+            sim_status, sim_fig, twin_hist_st, twin_hist_fig = refresh_integrated_live_panels()
+            return pill, strip, sim_status, sim_fig, f"{msg}\n\n{twin_hist_st}", twin_hist_fig
+
+        overview_live_outputs = [hero_mode_pill, overview_twin_kpis, *integrated_stream_outputs]
+        overview_live_start_btn.click(fn=_start_live_twin_overview, inputs=[], outputs=overview_live_outputs)
+        overview_live_stop_btn.click(fn=_stop_live_twin_overview, inputs=[], outputs=overview_live_outputs)
 
         def _run_pipeline_and_refresh():
             pipeline = fetch_sim_pipeline_result()

@@ -16,7 +16,8 @@ import plotly.graph_objects as go
 from registry.resolve import IN_SCOPE_ASSET_CODES
 
 API_BASE: Final[str] = os.getenv("ENTWINE_API_BASE", "http://127.0.0.1:8000")
-TIMEOUT_S: Final[float] = 8.0
+TIMEOUT_S: Final[float] = 10.0
+FORECAST_TIMEOUT_S: Final[float] = 35.0
 
 _STATUS_COLOR: Final[dict[str, str]] = {
     "ok": "#1f9d6b",
@@ -43,7 +44,8 @@ _SLD_POS_HINT: Final[dict[str, tuple[float, float]]] = {
 
 def _api_get(path: str, params: dict[str, Any] | None = None) -> Any:
     url = f"{API_BASE}{path}"
-    with httpx.Client(timeout=TIMEOUT_S, trust_env=False) as client:
+    req_timeout = FORECAST_TIMEOUT_S if "/forecast/" in path else TIMEOUT_S
+    with httpx.Client(timeout=req_timeout, trust_env=False) as client:
         resp = client.get(url, params=params)
         resp.raise_for_status()
         return resp.json()
@@ -291,8 +293,13 @@ def refresh_twin_history_panel(
                 yref="paper",
                 showarrow=False,
             )
+        mode = str(state.get("source_mode", "unknown"))
         fig.update_layout(
-            title=f"Digital-twin replay — {asset_code} (24 hours)",
+            title=(
+                f"Digital-twin live stream — {asset_code} (24 hours)"
+                if mode == "live"
+                else f"Digital-twin replay — {asset_code} (24 hours)"
+            ),
             xaxis_title="Twin source time (UTC)",
             yaxis_title="Real power (kW)",
             height=320,
@@ -300,7 +307,7 @@ def refresh_twin_history_panel(
         latest_power = state.get("real_power_kw")
         power_text = f"{float(latest_power):.2f} kW" if latest_power is not None else "not reported"
         status = (
-            f"**Twin replay:** `{asset_code}` | **Mode:** `{state.get('source_mode', 'unknown')}` | "
+            f"**Twin {mode}:** `{asset_code}` | **Mode:** `{mode}` | "
             f"**State as of:** `{as_of_raw}` | **Latest power:** `{power_text}` | "
             f"**24h readings:** `{len(readings)}`"
         )
@@ -330,16 +337,37 @@ def refresh_twin_forecast(
     """Render a requested calendar-day forecast without changing twin state."""
     fig = go.Figure()
     try:
-        requested_date = date.fromisoformat(target_date) if target_date else (
+        requested_date = date.fromisoformat(target_date.strip()) if (target_date and target_date.strip()) else (
             datetime.now(ZoneInfo(timezone_name)).date() + timedelta(days=1)
         )
-        payload = _api_get(
-            f"/api/v2/twin/forecast/{asset_code}",
-            params={
-                "target_date": requested_date.isoformat(),
-                "timezone": timezone_name,
-            },
-        )
+        try:
+            payload = _api_get(
+                f"/api/v2/twin/forecast/{asset_code}",
+                params={
+                    "target_date": requested_date.isoformat(),
+                    "timezone": timezone_name,
+                },
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422:
+                st = _api_get(f"/api/v2/twin/state/{asset_code}")
+                as_of_raw = st.get("as_of_time")
+                if isinstance(as_of_raw, str):
+                    as_of_local = datetime.fromisoformat(
+                        as_of_raw.replace("Z", "+00:00")
+                    ).astimezone(ZoneInfo(timezone_name))
+                    requested_date = as_of_local.date() + timedelta(days=1)
+                    payload = _api_get(
+                        f"/api/v2/twin/forecast/{asset_code}",
+                        params={
+                            "target_date": requested_date.isoformat(),
+                            "timezone": timezone_name,
+                        },
+                    )
+                else:
+                    raise
+            else:
+                raise
         if not isinstance(payload, dict) or not isinstance(payload.get("forecast"), list):
             raise ValueError("Twin forecast response must contain a forecast list.")
         points = payload["forecast"]
@@ -594,22 +622,114 @@ def stop_replay_ui() -> str:
         return f"Stop replay error: {exc}"
 
 
-def build_twin_tab_contents() -> None:
+def start_live_twin_ui(interval_sec: float = 5.0) -> str:
+    try:
+        res = _api_post(
+            "/api/v2/twin/live/start",
+            {"interval_sec": max(0.5, float(interval_sec or 5.0)), "max_ticks": 0},
+        )
+        return (
+            f"**Live Twin Active:** `sync_run_id={res.get('sync_run_id')}` "
+            f"| interval=`{res.get('interval_sec')}s` | mode=`live`"
+        )
+    except httpx.HTTPStatusError as exc:
+        detail = ""
+        try:
+            detail = str(exc.response.json().get("detail") or "")
+        except Exception:
+            detail = str(exc)
+        if exc.response.status_code == 409:
+            try:
+                st = _api_get("/api/v2/twin/live/status")
+                if st.get("status") == "running":
+                    return (
+                        f"**Live Twin Already Running:** ticks_ingested=`{st.get('ticks_ingested', 0)}` "
+                        f"| last_tick=`{st.get('last_tick_time') or 'starting'}`"
+                    )
+            except Exception:
+                pass
+            return f"**Start blocked (409):** {detail}"
+        return f"Start live twin error ({exc.response.status_code}): {detail}"
+    except Exception as exc:
+        return f"Start live twin error: {exc}"
+
+
+def stop_live_twin_ui() -> str:
+    try:
+        res = _api_post("/api/v2/twin/live/stop")
+        return (
+            f"**Live Twin Stopped:** ticks_ingested=`{res.get('ticks_ingested', 0)}` "
+            f"| episodes=`{res.get('episodes_detected', 0)}`"
+        )
+    except Exception as exc:
+        return f"Stop live twin error: {exc}"
+
+
+def process_grcf_jobs_ui() -> str:
+    try:
+        with httpx.Client(timeout=60.0, trust_env=False) as client:
+            resp = client.post(f"{API_BASE}/api/v2/twin/jobs/process", params={"max_jobs": 5})
+            resp.raise_for_status()
+            res = resp.json()
+        return (
+            f"**GrCF Job Worker:** processed=`{res.get('processed', 0)}` "
+            f"| done=`{res.get('done', 0)}` | failed=`{res.get('failed', 0)}`"
+        )
+    except Exception as exc:
+        return f"GrCF job processing error: {exc}"
+
+
+def triage_anomaly_ui(anomaly_id: int | float | None, new_status: str) -> str:
+    if anomaly_id is None:
+        return "Select an anomaly episode first."
+    aid = int(anomaly_id)
+    try:
+        url = f"{API_BASE}/api/v2/twin/anomalies/{aid}/status"
+        with httpx.Client(timeout=TIMEOUT_S, trust_env=False) as client:
+            resp = client.patch(url, json={"status": new_status})
+            resp.raise_for_status()
+            res = resp.json()
+        return f"**Episode #{aid} updated:** status=`{res.get('status')}` ({res.get('asset_code')})"
+    except Exception as exc:
+        return f"Triage update failed: {exc}"
+
+
+def _load_workbench_and_preview(
+    asset_code: str, start_iso: str, end_iso: str
+) -> tuple[go.Figure, pd.DataFrame, pd.DataFrame, int | None, go.Figure, str]:
+    """Load workbench data and auto-preview the newest anomaly episode."""
+    wb_fig, chk_df, ep_df, ep_msg = load_asset_workbench(asset_code, start_iso, end_iso)
+    if not ep_df.empty and "anomaly_id" in ep_df.columns and not pd.isna(ep_df.iloc[0]["anomaly_id"]):
+        first_aid = int(ep_df.iloc[0]["anomaly_id"])
+        ep_fig, ep_detail_md = inspect_episode(first_aid, False)
+        return wb_fig, chk_df, ep_df, first_aid, ep_fig, ep_detail_md
+    return wb_fig, chk_df, ep_df, None, go.Figure(), ep_msg
+
+
+def build_twin_tab_contents(blocks: gr.Blocks | None = None) -> None:
     """Populate the Gradio 'Twin' tab inside an active ``gr.Tab`` context."""
     gr.Markdown(
-        "## Powerhouse 1 Digital Twin (`source_mode = replay`, Advisory Only)\n"
-        "_Nine in-scope sources replicated bit-for-bit from curated `interval_telemetry`. "
-        "Edges are dashed until physically verified; node colours show status only._"
+        "## Powerhouse 1 Digital Twin (Live & Replay Operations)\n"
+        "_Nine in-scope sources monitored with real-time checks, hour-of-week baselines, "
+        "energy balance, cached CAFA detection, and async GrCF/GridReason explanations. "
+        "Edges remain dashed until physically verified; node colours show status only._"
     )
     with gr.Row():
-        replay_start = gr.Textbox(label="Replay Start (UTC)", value="2025-12-30T00:00:00Z")
-        replay_end = gr.Textbox(label="Replay End (UTC)", value="2026-01-31T11:00:00Z")
-        replay_speed = gr.Number(label="Speed (0=max, e.g. 5000)", value=5000.0)
-        btn_start = gr.Button("Start Replay")
-        btn_stop = gr.Button("Stop Replay")
+        live_interval = gr.Number(label="Live Tick Interval (sec)", value=5.0)
+        btn_live_start = gr.Button("Start Live Twin", variant="primary")
+        btn_live_stop = gr.Button("Stop Live Twin")
+        btn_process_jobs = gr.Button("Process Queued GrCF Jobs")
         btn_refresh = gr.Button("Refresh Twin")
 
-    sync_status_md = gr.Markdown("Click **Refresh Twin** or **Start Replay**.")
+    with gr.Accordion("Historical Replay Controls (Deterministic Verification)", open=False):
+        with gr.Row():
+            replay_start = gr.Textbox(label="Replay Start (UTC)", value="2025-12-30T00:00:00Z")
+            replay_end = gr.Textbox(label="Replay End (UTC)", value="2026-01-31T11:00:00Z")
+            replay_speed = gr.Number(label="Speed (0=max, e.g. 5000)", value=5000.0)
+            btn_start = gr.Button("Start Replay")
+            btn_stop = gr.Button("Stop Replay")
+
+    sync_status_md = gr.Markdown("Click **Start Live Twin**, **Refresh Twin**, or **Start Replay**.")
     sld_plot = gr.Plot(label="Single-Line Diagram")
     state_table = gr.Dataframe(label="Live Twin State (9 In-Scope Sources)")
 
@@ -651,6 +771,8 @@ def build_twin_tab_contents() -> None:
             ep_id_input = gr.Number(label="Episode anomaly_id", value=None, precision=0)
             btn_ep_view = gr.Button("Inspect Episode")
             btn_ep_explain = gr.Button("Queue GrCF Explanation")
+            btn_ep_ack = gr.Button("Acknowledge")
+            btn_ep_resolve = gr.Button("Resolve")
         ep_md = gr.Markdown("Load the workbench, then select an episode row to populate its ID.")
         ep_plot = gr.Plot(label="Observed vs GrCF Counterfactual")
 
@@ -692,10 +814,13 @@ def build_twin_tab_contents() -> None:
     )
     btn_start.click(fn=start_replay_ui, inputs=[replay_start, replay_end, replay_speed], outputs=[sync_status_md])
     btn_stop.click(fn=stop_replay_ui, inputs=[], outputs=[sync_status_md])
+    btn_live_start.click(fn=start_live_twin_ui, inputs=[live_interval], outputs=[sync_status_md])
+    btn_live_stop.click(fn=stop_live_twin_ui, inputs=[], outputs=[sync_status_md])
+    btn_process_jobs.click(fn=process_grcf_jobs_ui, inputs=[], outputs=[sync_status_md])
     btn_wb.click(
-        fn=load_asset_workbench,
+        fn=_load_workbench_and_preview,
         inputs=[wb_asset, wb_start, wb_end],
-        outputs=[wb_plot, wb_checks, wb_episodes, ep_md],
+        outputs=[wb_plot, wb_checks, wb_episodes, ep_id_input, ep_plot, ep_md],
     )
     wb_episodes.select(
         fn=episode_id_from_selection,
@@ -704,7 +829,31 @@ def build_twin_tab_contents() -> None:
     )
     btn_ep_view.click(fn=lambda aid: inspect_episode(aid, False), inputs=[ep_id_input], outputs=[ep_plot, ep_md])
     btn_ep_explain.click(fn=lambda aid: inspect_episode(aid, True), inputs=[ep_id_input], outputs=[ep_plot, ep_md])
+    btn_ep_ack.click(fn=lambda aid: triage_anomaly_ui(aid, "acknowledged"), inputs=[ep_id_input], outputs=[ep_md])
+    btn_ep_resolve.click(fn=lambda aid: triage_anomaly_ui(aid, "resolved"), inputs=[ep_id_input], outputs=[ep_md])
     btn_pf.click(fn=run_pf_whatif_ui, inputs=[pf_asset, pf_start, pf_end, pf_target], outputs=[pf_md, pf_plot])
+    target_blocks = blocks or gr.context.Context.root_block
+    if target_blocks is not None:
+        target_blocks.load(
+            fn=refresh_twin_overview,
+            inputs=[],
+            outputs=[sld_plot, state_table, sync_status_md, eb_plot, audit_table],
+        )
+        target_blocks.load(
+            fn=refresh_twin_forecast,
+            inputs=[forecast_asset, forecast_date],
+            outputs=[forecast_status, forecast_plot],
+        )
+        target_blocks.load(
+            fn=_load_workbench_and_preview,
+            inputs=[wb_asset, wb_start, wb_end],
+            outputs=[wb_plot, wb_checks, wb_episodes, ep_id_input, ep_plot, ep_md],
+        )
+        target_blocks.load(
+            fn=run_pf_whatif_ui,
+            inputs=[pf_asset, pf_start, pf_end, pf_target],
+            outputs=[pf_md, pf_plot],
+        )
     live_timer = gr.Timer(value=2.5)
     live_timer.tick(
         fn=refresh_twin_overview,
