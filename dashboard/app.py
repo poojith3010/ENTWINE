@@ -51,6 +51,7 @@ from interrogation.ollama_chat import (
     OllamaChatError,
     answer_question,
     check_ollama_status,
+    fetch_twin_api_context,
 )
 from validation.sim_pipeline import run_full_sim_pipeline
 from validation.live_meter_simulation import (
@@ -222,7 +223,7 @@ def fetch_twin_analysis_state() -> DashboardState:
         with httpx.Client(timeout=REQUEST_TIMEOUT) as client:
             anomalies_response = client.get(
                 f"{API_BASE}/api/v2/twin/anomalies",
-                params={"asset_code": TWIN_ANALYSIS_ASSET, "limit": 1},
+                params={"asset_code": TWIN_ANALYSIS_ASSET, "limit": 50},
             )
             anomalies_response.raise_for_status()
             anomalies = anomalies_response.json()
@@ -231,7 +232,11 @@ def fetch_twin_analysis_state() -> DashboardState:
 
             event: AnomalyPayload | None = None
             if anomalies:
-                anomaly_id = anomalies[0].get("anomaly_id")
+                selected = next(
+                    (row for row in anomalies if row.get("explanation_status") == "done"),
+                    anomalies[0],
+                )
+                anomaly_id = selected.get("anomaly_id")
                 if anomaly_id is None:
                     raise ValueError("Twin anomaly is missing anomaly_id.")
                 detail_response = client.get(
@@ -1207,45 +1212,47 @@ def fetch_latest_simulated_readings(
         return []
 
 
-def build_chat_live_context() -> str:
-    """Collect a compact snapshot of current simulator and anomaly data."""
-    context: dict[str, object] = {}
-    try:
-        status = fetch_simulator_status()
-        context["simulator"] = {
-            key: status.get(key)
-            for key in (
-                "status",
-                "meter_code",
-                "simulation_id",
-                "generated",
-                "persisted",
-                "failed",
-                "injected_anomalies",
-            )
-        }
-        context["latest_simulated_reading"] = status.get("latest_reading")
-        simulation_id = status.get("simulation_id")
-        if isinstance(simulation_id, str) and simulation_id:
-            context["recent_simulated_readings"] = fetch_latest_simulated_readings(
-                limit=10,
-                simulation_id=simulation_id,
-            )
-    except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        context["simulator_error"] = f"{type(exc).__name__}: {exc}"
+def build_chat_live_context(question: str = "") -> str:
+    """Collect a grounded snapshot from Powerhouse Twin v2 APIs and simulator/legacy endpoints."""
+    twin_payload, api_sources = fetch_twin_api_context(question=question, api_base=API_BASE)
+    context: dict[str, object] = dict(twin_payload)
+
+    if "simulator_sandbox" not in context:
+        try:
+            status = fetch_simulator_status()
+            context["simulator_sandbox"] = {
+                key: status.get(key)
+                for key in (
+                    "status",
+                    "meter_code",
+                    "simulation_id",
+                    "generated",
+                    "persisted",
+                    "failed",
+                    "injected_anomalies",
+                )
+            }
+            context["latest_simulated_reading"] = status.get("latest_reading")
+            if "/api/v1/simulator/status" not in api_sources:
+                api_sources.append("/api/v1/simulator/status")
+        except (httpx.HTTPError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            context["simulator_error"] = f"{type(exc).__name__}: {exc}"
 
     state = fetch_state()
     if state.event:
-        context["latest_anomaly"] = {
+        context["legacy_anomaly_event"] = {
             "time": state.event.get("time"),
             "detector_type": state.event.get("detector_type"),
             "explanation": state.explanation,
         }
-    if state.window:
-        context["telemetry_near_anomaly"] = state.window[-5:]
-    if state.error:
-        context["historical_data_status"] = state.error
-    return json.dumps(context, ensure_ascii=True, default=str)
+        if f"/api/v1/anomalies/{METER}" not in api_sources:
+            api_sources.append(f"/api/v1/anomalies/{METER}")
+    elif state.error:
+        context["legacy_data_status"] = state.error
+
+    banner = " ".join(f"[api: {uri}]" for uri in api_sources)
+    body = json.dumps(context, ensure_ascii=True, default=str)
+    return f"{banner}\n{body}".strip() if banner else body
 
 
 def respond_to_dashboard_chat(
@@ -1260,7 +1267,7 @@ def respond_to_dashboard_chat(
         response = answer_question(
             question=message,
             history=list(conversation),
-            live_context=build_chat_live_context(),
+            live_context=build_chat_live_context(message),
         )
     except (OllamaChatError, ValueError) as exc:
         response = f"**Assistant unavailable:** {exc}"

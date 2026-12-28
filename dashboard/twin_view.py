@@ -349,14 +349,17 @@ def refresh_twin_forecast(
                 },
             )
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 422:
-                st = _api_get(f"/api/v2/twin/state/{asset_code}")
-                as_of_raw = st.get("as_of_time")
-                if isinstance(as_of_raw, str):
-                    as_of_local = datetime.fromisoformat(
-                        as_of_raw.replace("Z", "+00:00")
-                    ).astimezone(ZoneInfo(timezone_name))
-                    requested_date = as_of_local.date() + timedelta(days=1)
+            if exc.response.status_code != 422:
+                raise
+            st = _api_get(f"/api/v2/twin/state/{asset_code}")
+            as_of_raw = st.get("as_of_time") if isinstance(st, dict) else None
+            payload = None
+            if isinstance(as_of_raw, str):
+                as_of_local = datetime.fromisoformat(
+                    as_of_raw.replace("Z", "+00:00")
+                ).astimezone(ZoneInfo(timezone_name))
+                requested_date = as_of_local.date() + timedelta(days=1)
+                try:
                     payload = _api_get(
                         f"/api/v2/twin/forecast/{asset_code}",
                         params={
@@ -364,10 +367,11 @@ def refresh_twin_forecast(
                             "timezone": timezone_name,
                         },
                     )
-                else:
-                    raise
-            else:
-                raise
+                except httpx.HTTPStatusError as retry_exc:
+                    if retry_exc.response.status_code != 422:
+                        raise
+            if payload is None:
+                payload = _api_get(f"/api/v2/twin/forecast/{asset_code}")
         if not isinstance(payload, dict) or not isinstance(payload.get("forecast"), list):
             raise ValueError("Twin forecast response must contain a forecast list.")
         points = payload["forecast"]
@@ -419,8 +423,11 @@ def refresh_twin_forecast(
                 hovertemplate="%{x}<br>Forecast: %{y:.1f} kW<extra></extra>",
             )
         )
+        target_day_label = payload.get("target_date") or (
+            f"next {payload.get('horizon_hours', 24)}h"
+        )
         fig.update_layout(
-            title=f"Full-history real-power forecast — {asset_code} ({requested_date})",
+            title=f"Full-history real-power forecast — {asset_code} ({target_day_label})",
             xaxis_title=f"Forecast valid time ({timezone_name})",
             yaxis_title="Real power (kW)",
             height=320,
@@ -430,27 +437,43 @@ def refresh_twin_forecast(
         if not isinstance(validation, dict):
             raise ValueError("Twin forecast response is missing validation metrics.")
         if validation.get("points"):
+            days_val = validation.get("backtest_days") or validation.get("days")
+            daily_mae = validation.get("daily_energy_mae_kwh")
+            daily_mae_part = (
+                f" | **Daily energy MAE:** `{daily_mae} kWh`"
+                if daily_mae is not None
+                else ""
+            )
+            status_val = validation.get("status") or validation.get("method")
             validation_text = (
-                f"**Matching-horizon backtest:** `{validation.get('backtest_days')}` days / "
+                f"**Matching-horizon backtest:** `{days_val}` days / "
                 f"`{validation.get('points')}` intervals | **MAE:** `{validation.get('mae_kw')} kW` "
-                f"| **Baseline MAE:** `{validation.get('baseline_mae_kw')} kW` "
-                f"| **Daily energy MAE:** `{validation.get('daily_energy_mae_kwh')} kWh` "
-                f"| **Status:** `{validation.get('status')}`"
+                f"| **Baseline MAE:** `{validation.get('baseline_mae_kw')} kW`"
+                f"{daily_mae_part}"
+                f" | **Status:** `{status_val}`"
             )
         else:
             validation_text = (
                 "**Matching-horizon backtest:** no matching holdout dates in available history; "
                 "accuracy at this lead time is unverified."
             )
-        status_text = (
-            f"**Model:** `{payload.get('model_name')}` | **Requested date:** "
-            f"`{payload.get('target_date')}` ({payload.get('timezone')}) | "
-            f"**Lead:** `{payload.get('lead_days')} days` | "
-            f"**Source cutoff:** `{payload.get('source_as_of')}` | "
-            f"**History:** `{payload.get('data_start')}` to `{payload.get('data_end')}` "
-            f"(`{payload.get('training_points')}` readings)\n\n"
-            f"**Predicted daily energy:** `{payload.get('daily_energy_kwh')} kWh`"
-        )
+        if payload.get("target_date") is not None:
+            status_text = (
+                f"**Model:** `{payload.get('model_name')}` | **Requested date:** "
+                f"`{payload.get('target_date')}` ({payload.get('timezone')}) | "
+                f"**Lead:** `{payload.get('lead_days')} days` | "
+                f"**Source cutoff:** `{payload.get('source_as_of')}` | "
+                f"**History:** `{payload.get('data_start')}` to `{payload.get('data_end')}` "
+                f"(`{payload.get('training_points')}` readings)\n\n"
+                f"**Predicted daily energy:** `{payload.get('daily_energy_kwh')} kWh`"
+            )
+        else:
+            status_text = (
+                f"**Model:** `{payload.get('model_name')}` | **Horizon:** "
+                f"`{payload.get('horizon_hours', 24)}h` | "
+                f"**Source cutoff:** `{payload.get('source_as_of')}` "
+                f"(`{payload.get('training_points')}` readings)"
+            )
         lower_daily = payload.get("daily_energy_lower_80_kwh")
         upper_daily = payload.get("daily_energy_upper_80_kwh")
         if lower_daily is not None and upper_daily is not None:
@@ -694,6 +717,56 @@ def triage_anomaly_ui(anomaly_id: int | float | None, new_status: str) -> str:
         return f"Triage update failed: {exc}"
 
 
+def refresh_operational_monitoring_ui() -> tuple[str, pd.DataFrame]:
+    """Fetch operational SLA, quality flags, job backlog, and connector status."""
+    try:
+        mon = _api_get("/api/v2/twin/monitoring")
+        conn = mon.get("connector") or {}
+        alerts = mon.get("alerts") or []
+        alert_str = " | ".join(str(a) for a in alerts) if alerts else "None"
+        summary_md = (
+            f"**Overall Health:** `{mon.get('overall_health', 'unknown')}` | "
+            f"**Assets Active:** `{mon.get('assets_active', 0)}/{mon.get('assets_total', 0)}` | "
+            f"**Stale (>1h):** `{mon.get('assets_stale', 0)}` | "
+            f"**Recent Checks (warn/fail):** `{mon.get('recent_checks_warn', 0)}/{mon.get('recent_checks_fail', 0)}`\n\n"
+            f"**Jobs (queued/done/failed):** `{mon.get('jobs_queued', 0)}/{mon.get('jobs_done', 0)}/{mon.get('jobs_failed', 0)}` | "
+            f"**Anomalies (new/ack/res):** `{mon.get('anomalies_new', 0)}/{mon.get('anomalies_acknowledged', 0)}/{mon.get('anomalies_resolved', 0)}`\n\n"
+            f"**SCADA Connector:** `{conn.get('status', 'stopped')}` ({conn.get('connector_type', 'none')}) | "
+            f"**Alerts:** {alert_str}"
+        )
+        per_asset = pd.DataFrame(mon.get("per_asset_health") or [])
+        return summary_md, per_asset
+    except Exception as exc:
+        return f"**Monitoring unavailable:** `{exc}`", pd.DataFrame()
+
+
+def start_connector_ui(connector_type: str, target_val: str, poll_sec: float) -> str:
+    cfg: dict[str, Any] = {}
+    if connector_type == "csv_drop":
+        cfg = {"drop_dir": target_val.strip() or "data/live_drop", "default_tz": "IST"}
+    elif connector_type == "http_poll":
+        cfg = {"url": target_val.strip(), "default_tz": "UTC"}
+    elif connector_type == "modbus_tcp":
+        host_port = (target_val or "127.0.0.1:502").split(":")
+        cfg = {"host": host_port[0], "port": int(host_port[1]) if len(host_port) > 1 else 502, "registers": []}
+    try:
+        res = _api_post(
+            "/api/v2/twin/connector/start",
+            {"connector_type": connector_type, "poll_interval_sec": max(1.0, float(poll_sec or 15.0)), "config": cfg},
+        )
+        return f"**Connector started:** `{res.get('connector_type')}` -> `{res.get('target')}`"
+    except Exception as exc:
+        return f"Connector start error: {exc}"
+
+
+def stop_connector_ui() -> str:
+    try:
+        res = _api_post("/api/v2/twin/connector/stop")
+        return f"**Connector stopped:** ticks_ingested=`{res.get('ticks_ingested', 0)}`"
+    except Exception as exc:
+        return f"Connector stop error: {exc}"
+
+
 def _load_workbench_and_preview(
     asset_code: str, start_iso: str, end_iso: str
 ) -> tuple[go.Figure, pd.DataFrame, pd.DataFrame, int | None, go.Figure, str]:
@@ -797,6 +870,24 @@ def build_twin_tab_contents(blocks: gr.Blocks | None = None) -> None:
         )
         audit_table = gr.Dataframe(label="cafa_audit_results")
 
+    with gr.Accordion("Operational Monitoring & Real Telemetry Connector", open=False):
+        with gr.Row():
+            conn_type = gr.Dropdown(
+                choices=["csv_drop", "http_poll", "modbus_tcp"],
+                value="csv_drop",
+                label="Connector Type",
+            )
+            conn_target = gr.Textbox(
+                value="data/live_drop",
+                label="Drop Folder / Endpoint URL / Host:Port",
+            )
+            conn_poll = gr.Number(value=15.0, label="Poll Interval (sec)")
+            btn_conn_start = gr.Button("Start Connector")
+            btn_conn_stop = gr.Button("Stop Connector")
+            btn_mon_refresh = gr.Button("Refresh Monitoring")
+        mon_status_md = gr.Markdown("Click **Refresh Monitoring** to inspect asset SLAs, check rates, and connector status.")
+        mon_table = gr.Dataframe(label="Operational Asset Health")
+
     btn_refresh.click(
         fn=refresh_twin_overview,
         inputs=[],
@@ -832,8 +923,16 @@ def build_twin_tab_contents(blocks: gr.Blocks | None = None) -> None:
     btn_ep_ack.click(fn=lambda aid: triage_anomaly_ui(aid, "acknowledged"), inputs=[ep_id_input], outputs=[ep_md])
     btn_ep_resolve.click(fn=lambda aid: triage_anomaly_ui(aid, "resolved"), inputs=[ep_id_input], outputs=[ep_md])
     btn_pf.click(fn=run_pf_whatif_ui, inputs=[pf_asset, pf_start, pf_end, pf_target], outputs=[pf_md, pf_plot])
+    btn_mon_refresh.click(fn=refresh_operational_monitoring_ui, inputs=[], outputs=[mon_status_md, mon_table])
+    btn_conn_start.click(fn=start_connector_ui, inputs=[conn_type, conn_target, conn_poll], outputs=[mon_status_md])
+    btn_conn_stop.click(fn=stop_connector_ui, inputs=[], outputs=[mon_status_md])
     target_blocks = blocks or gr.context.Context.root_block
     if target_blocks is not None:
+        target_blocks.load(
+            fn=refresh_operational_monitoring_ui,
+            inputs=[],
+            outputs=[mon_status_md, mon_table],
+        )
         target_blocks.load(
             fn=refresh_twin_overview,
             inputs=[],
